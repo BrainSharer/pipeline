@@ -65,6 +65,7 @@ Explanation for the tasks:
  
 """
 import argparse
+import json
 from pathlib import Path
 import sys
 from timeit import default_timer as timer
@@ -94,6 +95,8 @@ if __name__ == "__main__":
     parser.add_argument("--uuid", help="Force prev. uuid; used for debug", required=False, default=None, type=str)
     parser.add_argument("--state_id", help="Enter URL ID with polygons", required=False, default=0, type=int)
     parser.add_argument("--layer_name", help="layer name of URL ", required=False, default=None, type=str)
+    parser.add_argument('--thresholds', type=json.loads, required=False, help='thresholds  \'{"21":2000,"25":1400}\'', default={})
+
     parser.add_argument(
         "--task",
         help="Enter the task you want to perform: \
@@ -115,6 +118,7 @@ if __name__ == "__main__":
     arg_uuid = args.uuid
     layer_name = args.layer_name
     state_id = args.state_id
+    thresholds = args.thresholds
     task = str(args.task).strip().lower()
 
     pipeline = Pipeline(
@@ -128,6 +132,7 @@ if __name__ == "__main__":
         state_id=state_id,
         layer_name=layer_name,
         shard=shard,
+        thresholds=thresholds,
         debug=debug
     )
 

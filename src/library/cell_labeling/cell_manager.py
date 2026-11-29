@@ -59,7 +59,11 @@ class CellManager:
             x, y, w, h = cv2.boundingRect(polygon)
             cropped_image = masked_image[y:y+h, x:x+w]
             write_image(cropped_outpath, cropped_image, message=f'Error writing {cropped_outpath}')
-            threshold = self.extract_axon_threshold(cropped_image)
+            if section_number in self.thresholds:
+                threshold = self.thresholds[section_number]
+                print(f'Using threshold from command line: {threshold} for section: {section_number}')
+            else: 
+                threshold = self.extract_axon_threshold(cropped_image)
             
             cropped_image[cropped_image < threshold] = 0
             cropped_image = self.remove_white_objects(cropped_image, threshold, min_size=10)

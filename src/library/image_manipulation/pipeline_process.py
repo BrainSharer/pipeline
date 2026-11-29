@@ -7,7 +7,6 @@ the only required argument.
 All imports are listed by the order in which they are used in the 
 """
 
-from collections import OrderedDict
 import os, sys
 import shutil
 import SimpleITK as sitk
@@ -89,6 +88,7 @@ class Pipeline(
         state_id: int = 0,
         layer_name: str = None,
         shard: bool = False,
+        thresholds: dict = None,
         debug: bool = False,
         use_mask: bool = False,
     ):
@@ -116,6 +116,7 @@ class Pipeline(
         self.task = task
         self.downsample = downsample
         self.shard = shard
+        self.thresholds = {int(k): v for k, v in thresholds.items()}
         self.debug = debug
         self.use_mask = use_mask
         self.fileLocationManager = FileLocationManager(animal, data_path=data_path)
@@ -255,6 +256,7 @@ class Pipeline(
         if self.channel == 1:
             self.create_mask()
         print(f'Finished {self.TASK_MASK}.')
+
 
     def cell_labeling(self):
         print(self.TASK_CELL_LABELS)
