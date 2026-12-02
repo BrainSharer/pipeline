@@ -150,9 +150,20 @@ class NgPrecomputedMaker:
         print(f'Writing transfer task with {workers} workers')
         # I have been having trouble with newer versions of cloud volume and the sharded transfer tasks.  
 
-        task = tc.create_transfer_tasks(cloudpath, dest_layer_path=outpath, max_mips=mips, chunk_size=chunks[0], mip=0, skip_downsamples=True)
+        if self.shard:
+            task = tc.create_image_shard_transfer_tasks(cloudpath, outpath, 
+                                                        chunk_size=chunks[0], 
+                                                        mip=0)
+        else:
+            task = tc.create_transfer_tasks(cloudpath, 
+                                            dest_layer_path=outpath, 
+                                            max_mips=mips, 
+                                            chunk_size=chunks[0], 
+                                            mip=0, 
+                                            skip_downsamples=True)
 
-        print(f'Creating transfer task with chunks={chunks[0]} to layer {outpath} sharded=false')
+
+        print(f'Creating transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
 
         tq.insert(task)
         tq.execute()
