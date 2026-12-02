@@ -8,13 +8,11 @@ import inspect
 from PIL import Image
 from aicspylibczi import CziFile
 from aicsimageio import AICSImage
-from pylibCZIrw import czi as pyczi
 
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import hashlib
 
-from library.utilities.utilities_process import write_image
 from library.utilities.utilities_mask import equalized
 
 
@@ -75,8 +73,6 @@ class CZIManager():
         channels_activated = parsed_metadata.findall(".//Channel[@IsActivated='true']")
         for channel_idx, channel in enumerate(channels_activated):
             channel_name = channel.get('Name')
-            channel_description = channel.get('Description')
-            channel_str = ET.tostring(channel, encoding='unicode')
 
             #Can we auto-detect dye/virus? store in channel_description?
             if (channel_idx+1) == 1:
@@ -85,7 +81,10 @@ class CZIManager():
                 mode = "virus"
             else:
                 mode = "unknown"
-            tracing_data.append({"id": str(channel_idx+1), "mode": mode, "description": channel_name, "channel_name": "C"+str(channel_idx+1)})
+            tracing_data.append({"id": str(channel_idx+1), 
+                                 "mode": mode, 
+                                 "description": channel_name, 
+                                 "channel_name": "C"+str(channel_idx+1)})
         
         json_meta = {"Neuroanatomical_tracing": {}}
         for item in tracing_data:
@@ -144,54 +143,6 @@ class CZIManager():
         region = self.get_scene_dimension(scene_index)
         return self.file.read_mosaic(region=region, scale_factor=scale, C=channel - 1)[0]
 
- 
-def extract_tiff_from_cziORIG(file_key: tuple[str, str, int, bool, str]) -> None:
-    pass
-    """Gets the TIFF file out of the CZI and writes it to the filesystem
-        :param file_key: a tuple of: czi_file, output_path, checksum_filepath, scenei, channel, scale, debug
-    
-    czi_file, outfile, scenei, channel, scale = file_key    
-    czi = CZIManager(czi_file)
-    data = None
-    try:
-        data = czi.get_scene(scene_index=scenei, channel=channel, scale=scale)
-    except Exception as e:
-        print(f" ERROR READING [extract_tiff_from_czi]: {scenei=}, {channel=}, {czi_file=}; {e=}")
-        return
-    
-    message = f"ERROR WRITING [extract_tiff_from_czi]: {czi_file=} -> {outfile=}, {scenei=}, {channel=} ... SKIPPING"
-    write_image(outfile, data, message=message)
-    """
- 
-def extract_tiff_from_czi(file_key: tuple[str, str, int, bool, str]) -> None:
-    """
-    Extracts a TIFF image from a CZI file based on the provided parameters.
-    :param file_key (tuple[str, str, int, bool, str]): A tuple containing the following elements:
-    - czi_file (str): Path to the input CZI file.
-    - outfile (str): Path to the output TIFF file.
-    - scenei (int): Index of the scene to extract.
-    - channel (int): Channel number to extract.
-    - scale (bool): Scaling factor for the image.
-    :return None
-    :raise IOError: If there is an error writing the output TIFF file.
-    """
-    
-    czi_file, outfile, scenei, channel, scale = file_key    
-    with pyczi.open_czi(czi_file) as czidoc:
-        # get the bounding boxes for each individual scene
-        scenes_bounding_rectangle = czidoc.scenes_bounding_rectangle
-        try:
-            bounding_box = scenes_bounding_rectangle[scenei]
-        except KeyError:
-            print(f"Bounding box for scene {scenei} not found in CZI={czi_file} channel={channel}")
-            print(f"\tCould not create {outfile}")
-            return
-        data = czidoc.read(plane={"T": 0, "Z": 0, "C": channel - 1}, zoom=scale, roi=(bounding_box.x, bounding_box.y, bounding_box.w, bounding_box.h))
-        if data.ndim == 3 and data.shape[2] == 1:
-            data = data.squeeze(axis=2)
-    
-        message = f"ERROR WRITING [extract_tiff_from_czi]: {czi_file=} -> {outfile=}, {scenei=}, {channel=} ... SKIPPING"
-        write_image(outfile, data, message=message)
 
 
 def extract_png_from_czi(file_key: tuple, normalize: bool = True):

@@ -4,10 +4,12 @@ import glob
 import sys
 from pathlib import Path
 import hashlib
+from gevent.ares import channel
 from tqdm import tqdm
+from pylibCZIrw import czi as pyczi
 
-from library.image_manipulation.czi_manager import extract_tiff_from_czi, extract_png_from_czi
-from library.utilities.utilities_process import DOWNSCALING_FACTOR
+from library.image_manipulation.czi_manager import extract_png_from_czi
+from library.utilities.utilities_process import DOWNSCALING_FACTOR, write_image
 
 
 class TiffExtractor():
@@ -70,7 +72,28 @@ class TiffExtractor():
             scene = section.scene_index
             if self.debug:
                 print(f"extracting from {os.path.basename(czi_file)}, {scene=}, to {outfile}")
-            extract_tiff_from_czi([czi_file, outfile, scene, self.channel, scale_factor])
+
+            with pyczi.open_czi(czi_file) as czidoc:
+                # get the bounding boxes for each individual scene
+                scenes_bounding_rectangle = czidoc.scenes_bounding_rectangle
+                try:
+                    bounding_box = scenes_bounding_rectangle[scene]
+                except KeyError:
+                    print(f"Bounding box for scene {scene} not found in CZI={czi_file} channel={channel}")
+                    print(f"\tCould not create {outfile}")
+                    
+                plane={"T": 0, "Z": 0, "C": self.channel - 1}
+                zoom=scale_factor
+                roi=(bounding_box.x, bounding_box.y, bounding_box.w, bounding_box.h)
+                data = czidoc.read(plane=plane, zoom=zoom, roi=roi)
+                if data.ndim == 3 and data.shape[2] == 1:
+                    data = data.squeeze(axis=2)
+            
+                message = f"ERROR WRITING [extract_tiff_from_czi]: {czi_file=} -> {outfile=}, {scene=}, {channel=} ... SKIPPING"
+                write_image(outfile, data, message=message)
+
+
+
 
     def check_startingfiles(self):
         starting_files = glob.glob(

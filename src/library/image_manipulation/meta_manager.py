@@ -74,6 +74,7 @@ class MetaUtilities:
 
         else:
             self.fileLogger.logevent("NOTHING TO PROCESS - SKIPPING")
+            print(f'No CZI files to process for slide metadata extraction and database insertion. Skipping this step.')
 
 
     def czi_directory_validation(self, czi_files):
