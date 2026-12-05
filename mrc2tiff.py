@@ -1,7 +1,6 @@
 import os
 import mrcfile
 import tifffile as tiff
-from tqdm import tqdm
 
 def convert_mrc_to_nifti_and_tiff(input_mrc, tiff_dir):
     # Create output directory if it doesn't exist
@@ -15,7 +14,7 @@ def convert_mrc_to_nifti_and_tiff(input_mrc, tiff_dir):
     dtype = mrc.data.dtype
     print("MRC dtype:", dtype)
 
-    for z in tqdm(range(mrc.data.shape[0])):
+    for z in range(mrc.data.shape[0]):
         slice_path = os.path.join(tiff_dir, str(z).zfill(4) + '.tif')
         print(f'Saving slice {z} to {slice_path}')
         tiff.imwrite(slice_path, mrc.data[z, :, :], compression='lzw')
