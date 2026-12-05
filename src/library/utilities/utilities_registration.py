@@ -127,7 +127,7 @@ def create_rigid_parameters(elastixImageFilter, defaultPixelValue="0.0"):
     
     rigid_params["UseRandomSampleRegion"] = ["true"]
     #rigid_params["SampleRegionSize"] = ["50"]
-    rigid_params["ResultImageFormat"] = ["tif"]
+    #rigid_params["ResultImageFormat"] = ["tif"]
     rigid_params["Interpolator"] = ["LinearInterpolator"]
     rigid_params["ResampleInterpolator"] = ["FinalBSplineInterpolator"]
     rigid_params["ImageSampler"] = ["Random"]

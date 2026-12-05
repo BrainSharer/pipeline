@@ -1,8 +1,5 @@
-import numbers
 import os
 import sys
-from cv2 import threshold
-from cv2 import threshold
 from packaging.version import Version
 import cloudvolume
 from cloudvolume import CloudVolume
@@ -11,7 +8,6 @@ import igneous.task_creation as tc
 import numpy as np
 
 from library.image_manipulation.neuroglancer_manager import NumpyToNeuroglancer
-from library.utilities.utilities_process import test_dir
 from library.image_manipulation.image_manager import ImageManager
 XY_CHUNK = 64
 Z_CHUNK = 16
@@ -161,7 +157,6 @@ class NgPrecomputedMaker:
                                             chunk_size=chunks[0], 
                                             mip=0, 
                                             skip_downsamples=True)
-
 
         print(f'Creating transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
 

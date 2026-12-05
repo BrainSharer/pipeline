@@ -109,55 +109,7 @@ class ElastixManager():
                     f.write('\n')
 
     def affine_align_stack(self):
-        def get_transform_parameters(transform):
-            if isinstance(transform, sitk.CompositeTransform):
-                sub_tx = transform.GetNthTransform(0)
-                # Convert to Euler2DTransform to access rotation angle
-                euler_2d = sitk.Euler2DTransform(sub_tx)
-                # Get the rotation angle in radians
-                rotation = euler_2d.GetAngle()
-                xshift, yshift = euler_2d.GetTranslation()
-            else:
-                rotation = transform.GetAngle()
-                xshift, yshift = transform.GetTranslation()
-            return rotation, xshift, yshift
-
-        
-        #self.transform_method = sitk.AffineTransform(2)
-        transformations = {}
-        self.transform_method = sitk.Euler2DTransform()
         files, nfiles, *_ = test_dir(self.animal, self.input, self.section_count, True, same_size=True)
-
-        for i in range(1, nfiles):
-            fixed_index = os.path.splitext(files[i - 1])[0]
-            moving_index = os.path.splitext(files[i])[0]
-            transform = self.align_images_sitk(fixed_index, moving_index)
-            transformations[i] = transform
-
-        midpoint = nfiles // 2
-        reference_file = os.path.join(self.input, f"{str(midpoint).zfill(3)}.tif")
-        reference_image = sitk.ReadImage(reference_file, sitk.sitkFloat32)
-
-        transformation_to_previous_sec = {}
-        image_manager = ImageManager(self.fileLocationManager.get_directory(channel=1, downsample=True, inpath=CLEANED_DIR))
-        center = image_manager.center
-        for i in range(1, nfiles):                
-            rotation, xshift, yshift = get_transform_parameters(transformations[i])
-            T = parameters_to_rigid_transform(rotation, xshift, yshift, center)
-            transformation_to_previous_sec[i] = T
-
-        for moving_index in range(nfiles):
-            if moving_index == midpoint:
-                T_composed = np.eye(3)
-            elif moving_index < midpoint:
-                T_composed = np.eye(3)
-                for i in range(midpoint, moving_index, -1):
-                    T_composed = np.dot(np.linalg.inv(transformation_to_previous_sec[i]), T_composed)
-            else:
-                T_composed = np.eye(3)
-                for i in range(midpoint + 1, moving_index + 1):
-                    T_composed = np.dot(transformation_to_previous_sec[i], T_composed)
-
             moving_file = os.path.join(self.input, f"{str(moving_index).zfill(3)}.tif")
             moving_image = sitk.ReadImage(moving_file, sitk.sitkFloat32)
             final_transform = matrix3x3_to_sitk_rigid2d(T_composed)
@@ -166,48 +118,11 @@ class ElastixManager():
                 reference_image,
                 final_transform,
                 sitk.sitkLinear,
-                0.0,
+                moving_image.GetNumberOfComponentsPerPixel(),
                 moving_image.GetPixelID(),
             )
             file_outpath = os.path.join(self.output, str(moving_index).zfill(3) + ".tif")
-            sitk.WriteImage(sitk.Cast(moving_resampled, sitk.sitkUInt16), file_outpath)
-
-
-        """
-        for moving_index in range(nfiles):
-            if moving_index == midpoint:
-                T_composed = np.eye(3)
-            elif moving_index < midpoint:
-                T_composed = np.eye(3)
-                for i in range(midpoint, moving_index, -1):
-                    matrix_transformation = rigid_composite_to_matrix3x3(transformation_to_previous_sec[i])
-                    T_composed = np.dot(np.linalg.inv(matrix_transformation), T_composed)
-            else:
-                T_composed = np.eye(3)
-                for i in range(midpoint + 1, moving_index + 1):
-                    matrix_transformation = rigid_composite_to_matrix3x3(transformation_to_previous_sec[i])
-                    T_composed = np.dot(matrix_transformation, T_composed)
-
-            final_transform = matrix3x3_to_sitk_rigid2d(T_composed)
-        """
-
-
-
-        """
-        for moving_index in tqdm(range(nfiles)):
-            if moving_index == midpoint:
-                T_composed = self.transform_method
-            elif moving_index < midpoint:
-                T_composed = self.transform_method
-                for i in range(midpoint, moving_index, -1):
-                    transform = transformation_to_previous_sec[i]
-                    T_composed = sitk.CompositeTransform([transform.GetInverse(), T_composed])
-            else:
-                T_composed = self.transform_method
-                for i in range(midpoint + 1, moving_index + 1):
-                    T_composed = sitk.CompositeTransform([transformation_to_previous_sec[i], T_composed])
-        """
-
+            sitk.WriteImage(sitk.Cast(moving_resampled, sitk.sitkInt8), file_outpath)
 
 
 
@@ -364,7 +279,7 @@ class ElastixManager():
         self.logpath = os.path.join(self.fileLocationManager.prep, 'registration', 'iteration_logs')
         os.makedirs(self.logpath, exist_ok=True)
 
-        elastixImageFilter.SetOutputDirectory(self.logpath)        
+        #elastixImageFilter.SetOutputDirectory(self.logpath)        
 
         if self.debug and moving_index == '001':
             elastixImageFilter.PrintParameterMap()
@@ -386,7 +301,8 @@ class ElastixManager():
                 for key, value in transform_map.items():
                     print(f"{key}: {value}")        
 
-        metric = self.get_metric(self.logpath)
+        #metric = self.get_metric(self.logpath)
+        metric = 0
         R, x, y = elastixImageFilter.GetTransformParameterMap()[0]["TransformParameters"][0:3]
 
         return float(R), float(x), float(y), float(metric)

@@ -113,22 +113,7 @@ class ImageCleaner:
         self.fileLogger.logevent(f"MASK FOLDER: {MASKS}")
         self.fileLogger.logevent(f"CLEANED [OUTPUT] FOLDER: {CLEANED}")
 
-        self.parallel_create_cleaned(INPUT, CLEANED, MASKS)
-
-    def parallel_create_cleaned(
-        self, input_path: str, cleaned_path: Path, masks_path: str
-    ):
-        """Do the image cleaning in parallel
-
-        :param INPUT: str of file location input
-        :param CLEANED: str of file location output
-        :param MASKS: str of file location of masks
-        """
-        if self.debug:
-            current_function_name = inspect.currentframe().f_code.co_name
-            print(f"DEBUG: {self.__class__.__name__}::{current_function_name} START")
-
-        image_manager = ImageManager(input_path)
+        image_manager = ImageManager(INPUT)
         self.bgcolor = image_manager.get_bgcolor()
         print(
             f"Background color for cleaning is {self.bgcolor} for animal {self.animal} channel {self.channel} downsample={self.downsample}"
@@ -147,20 +132,20 @@ class ImageCleaner:
         flip = self.sqlController.scan_run.flip
         test_dir(
             self.animal,
-            input_path,
+            INPUT,
             self.section_count,
             self.downsample,
             same_size=False,
         )
-        files = sorted(os.listdir(input_path))
+        files = sorted(os.listdir(INPUT))
 
         file_keys = []
         for file in files:
-            infile = Path(input_path, file)
-            outfile = Path(cleaned_path, file)  # regular-birdstore
+            infile = Path(INPUT, file)
+            outfile = Path(CLEANED, file)  # regular-birdstore
             if os.path.exists(outfile):
                 continue
-            maskfile = Path(masks_path, file)
+            maskfile = Path(MASKS, file)
             file_keys.append(
                 [
                     infile,
