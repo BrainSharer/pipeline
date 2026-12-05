@@ -15,14 +15,15 @@ def convert_mrc_to_nifti_and_tiff(input_mrc, tiff_dir, debug=False):
     dtype = mrc.data.dtype
     print("MRC dtype:", dtype)
 
-    limit = mrc.data.shape[0]
     if debug:
-        limit = 10
+        nz = 10
 
-    for z in range(limit):
+    print(f'Working on {nz} slices, saving to {tiff_dir}')
+
+    for z in range(nz):
         slice = mrc.data[z, :, :]
         slice_path = os.path.join(tiff_dir, str(z).zfill(4) + '.tif')
-        print(f'Saving slice {z}: {slice.shape=}, {slice.dtype=} to {slice_path}')
+        print(f'Saving slice {z}: {slice.shape=}, {slice.dtype=}, {slice.ndim=} to {slice_path}')
         if os.path.exists(slice_path):
             print(f"Slice {z} already exists at {slice_path}, skipping.")
         else:
