@@ -14,6 +14,7 @@ def convert_mrc_to_nifti_and_tiff(input_mrc, tiff_dir, debug=False):
     print(f"Dimensions: nx={nx}, ny={ny}, nz={nz}")
     dtype = mrc.data.dtype
     print("MRC dtype:", dtype)
+    print("MRC voxels size:", mrc.voxel_size)
 
     if debug:
         nz = 10
