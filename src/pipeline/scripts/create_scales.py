@@ -194,17 +194,17 @@ if __name__ == "__main__":
                                     target_chunk_bytes=512 * 1024, 
                                     min_dim_stop=256) 
 
-    header = f"{'Mip':<4} | {'Resolution (nm)':<18} | {'Scale':<12} | {'Factor':<10} | {'Chunk Size':<16} | {'Volume Size':<20} | {'Total Chunks':>12}"
+    header = f"{'Mip':<4} | {'Resolution (nm)':<22} | {'Scale':<14} | {'Factor':<10} | {'Chunk Size':<16} | {'Volume Size':<22} | {'Total Chunks':>12}"
     print(header)
     print("-" * len(header))
     for m in pyramid:
         print(
             f"{m['mip']:<4} | "
-            f"{str(m['resolution_nm']):<18} | "
-            f"{str(m['scale_factor']):<12} | "
+            f"{str(m['resolution_nm']):<22} | "
+            f"{str(m['scale_factor']):<14} | "
             f"{str(m['step_factor']):<10} | "
             f"{str(m['chunk_size']):<16} | "
-            f"{str(m['volume_size']):<20} | "
+            f"{str(m['volume_size']):<22} | "
             f"{m['total_chunks']:>12,}"
         )
 
