@@ -109,20 +109,7 @@ class ElastixManager():
                     f.write('\n')
 
     def affine_align_stack(self):
-        files, nfiles, *_ = test_dir(self.animal, self.input, self.section_count, True, same_size=True)
-            moving_file = os.path.join(self.input, f"{str(moving_index).zfill(3)}.tif")
-            moving_image = sitk.ReadImage(moving_file, sitk.sitkFloat32)
-            final_transform = matrix3x3_to_sitk_rigid2d(T_composed)
-            moving_resampled = sitk.Resample(
-                moving_image,
-                reference_image,
-                final_transform,
-                sitk.sitkLinear,
-                moving_image.GetNumberOfComponentsPerPixel(),
-                moving_image.GetPixelID(),
-            )
-            file_outpath = os.path.join(self.output, str(moving_index).zfill(3) + ".tif")
-            sitk.WriteImage(sitk.Cast(moving_resampled, sitk.sitkInt8), file_outpath)
+        pass
 
 
 

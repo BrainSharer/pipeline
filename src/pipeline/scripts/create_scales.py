@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 from typing import List, Tuple
 from PIL import Image
+from dask.graph_manipulation import chunks
 Image.MAX_IMAGE_PIXELS = None
 
 PIPELINE_ROOT = Path("./src").absolute()
@@ -68,7 +69,6 @@ def calculate_mip_pyramid(
     vol_size = list(size_xyz)
     scale_factor = [1, 1, 1]
     step_factor = [1, 1, 1]
-
     def get_chunk_size(current_res: list[float]) -> tuple[int, int, int]:
             """Allocate chunk dimensions inversely proportional to voxel spacing
 
@@ -190,8 +190,7 @@ if __name__ == "__main__":
                                     size_xyz=(nx, ny, z_dim), 
                                     dtype_bytes=2, 
                                     target_chunk_bytes=512 * 1024, 
-                                    min_dim_stop=256) 
-
+                                    min_dim_stop=512//2) 
     header = f"{'Mip':<4} | {'Resolution (nm)':<22} | {'Scale':<14} | {'Factor':<10} | {'Chunk Size':<16} | {'Volume Size':<22} | {'Total Chunks':>12}"
     print(header)
     print("-" * len(header))
@@ -206,25 +205,12 @@ if __name__ == "__main__":
             f"{m['total_chunks']:>12,}"
         )
 
-    exit(1)
 
-
-
-
-    #scales, resolutions, chunks = compute_mipmaps(resolution)
-    #print(f'resolution: {resolutions}')
-    #print(f'scales: {scales}')
-    #print(f'chunks: {chunks}')
-
-    #for mip, (scale, resolution, chunk) in enumerate(zip(scales, resolutions, chunks)):
-    #    print(f'{mip=} Scale factor: {scale} Resolution: {resolution} Chunk: {chunk}')
-    base_chunk_size = (64,64,64)
+    print('\n####################################################\n')
 
     
-    resolutions, scales, chunks = NgPrecomputedMaker.compute_mipmaps(base_resolution=resolution, base_chunk_size=base_chunk_size)
+    resolutions, scales, chunks = NgPrecomputedMaker.compute_mipmaps(res_um=(x, y, z), size_xyz=(nx, ny, z_dim))
     print_pyramid(resolutions, scales, chunks)
-    chunk_size = _compute_chunk_size(resolution, [17321, 15481,2942])
-    print(f"Computed chunk size for volume [17321, 15481, 2942] with resolution {resolution}: {chunk_size}")
 
 
  

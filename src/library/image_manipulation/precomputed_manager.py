@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 from packaging.version import Version
@@ -43,16 +44,15 @@ class NgPrecomputedMaker:
         zresolution = self.sqlController.scan_run.zresolution
         resolution = db_resolution
         if self.downsample:
-          if zresolution < 20:
+            if zresolution < 20:
                 zresolution *=  self.scaling_factor
 
-          resolution *=  self.scaling_factor         
+            resolution *=  self.scaling_factor         
 
         resolution = resolution
         zresolution = zresolution
         scales = (resolution, resolution, zresolution)
         return scales
-
 
     def create_neuroglancer(self):
         """create the Seung lab cloud volume format from the image stack
@@ -66,8 +66,7 @@ class NgPrecomputedMaker:
         else:
             chunks = [image_manager.height//16, image_manager.width//16, 1] # 1796x984
 
-
-        #test_dir(self.animal, self.input, self.section_count, self.downsample, same_size=True)
+        # test_dir(self.animal, self.input, self.section_count, self.downsample, same_size=True)
         scales = self.get_scales()
         scales = tuple(int(s*1000) for s in scales) # convert from microns to nanometers for neuroglancer
         print(f'scales={scales} scaling_factor={self.scaling_factor} downsample={self.downsample}')
@@ -78,7 +77,7 @@ class NgPrecomputedMaker:
             dtype = 'uint8'
         print(f'volume_size={image_manager.volume_size} ndim={image_manager.ndim} dtype={dtype} num_channels={num_channels}')
         print(f'Creating initial pretransfer data with chunks={chunks}')
-        
+
         ng = NumpyToNeuroglancer(
             self.animal,
             None,
@@ -88,7 +87,7 @@ class NgPrecomputedMaker:
             num_channels=num_channels,
             chunk_size=chunks,
         )
-        
+
         ng.init_precomputed(self.rechunkme_path, image_manager.volume_size)
         file_keys = []
         for i, f in enumerate(image_manager.files):
@@ -103,26 +102,18 @@ class NgPrecomputedMaker:
             self.run_commands_concurrently(ng.process_image, file_keys, workers)
         ng.precomputed_vol.cache.flush()
 
-
     def create_downsamples(self):
         """Downsamples the neuroglancer cloudvolume this step is needed to make the files viewable in neuroglancer
         """
 
         image_manager = ImageManager(self.input)
-        resolutions = self.get_scales()
 
-        if image_manager.len_files < Z_CHUNK:
-            z_chunk = image_manager.len_files
-        else:
-            z_chunk = Z_CHUNK
-
-        if NgPrecomputedMaker.is_isomorphic(resolutions):
-            base_chunks = [XY_CHUNK, XY_CHUNK, XY_CHUNK]
-        else:                
-            base_chunks = [XY_CHUNK, XY_CHUNK, z_chunk]
-
-        factors, resolutions, chunks = self.compute_mipmaps(self.get_scales(), base_chunks)
-        mips = len(factors) - 1  # number of downsampled levels to create (excluding the original)
+        factors, resolutions, chunks = self.compute_mipmaps(self.get_scales(), size_xyz=image_manager.volume_size)
+        print(f'len factors={len(factors)} len resolutions={len(resolutions)} len chunks={len(chunks)}')
+        factors.pop(0)  # remove the first factor since it corresponds to the original resolution
+        resolutions.pop(0)  # remove the first resolution since it corresponds to the original resolution
+        chunks.pop(0)  # remove the first chunk size since it corresponds to the original resolution
+        mips = len(factors)  # number of downsampled levels to create (excluding the original)
         outpath = f"file://{self.output}"
         if not os.path.exists(self.rechunkme_path):
             print(f"DIR {self.rechunkme_path} does not exist, exiting.")
@@ -130,8 +121,7 @@ class NgPrecomputedMaker:
 
         if self.debug or len(chunks) == 0:
             np.set_printoptions(legacy="1.25")
-            print(f'original scales: {self.get_scales()}')
-            print(f'base chunks {base_chunks} ')
+            print(f'Resolution: {self.get_scales()}')
             print(f"factors={factors}")
             print(f"resolutions={resolutions}")
             print(f"chunks={chunks}")
@@ -144,7 +134,7 @@ class NgPrecomputedMaker:
         tq = LocalTaskQueue(parallel=workers)
 
         print(f'Writing transfer task with {workers} workers')
-        # I have been having trouble with newer versions of cloud volume and the sharded transfer tasks.  
+        # I have been having trouble with newer versions of cloud volume and the sharded transfer tasks.
 
         if self.shard:
             task = tc.create_image_shard_transfer_tasks(cloudpath, outpath, 
@@ -177,11 +167,9 @@ class NgPrecomputedMaker:
             else:
                 task = tc.create_downsampling_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, compress=True, factor=factor, chunk_size=chunk_mip)
             print(f'Creating downsample task at mip={mip} factor={factor} with chunks={chunk_mip} resolution = {resolution} sharded={self.shard}')
-            
+
             tq.insert(task)            
             tq.execute()
-
-
 
     @staticmethod
     def compute_mipmapsAI(base_resolution, base_chunk):
@@ -260,19 +248,97 @@ class NgPrecomputedMaker:
         """
         if len(resolution) != 3:
             raise ValueError("Resolution must contain exactly three dimensions (x, y, z).")
-            
+
         # Find the maximum and minimum spacing among the three dimensions
         max_res = max(resolution)
         min_res = min(resolution)
-        
+
         # Calculate the relative difference based on the largest dimension
         relative_diff = (max_res - min_res) / max_res
-        
+
         return relative_diff <= tolerance
 
     @staticmethod
-    def compute_mipmaps(base_resolution, base_chunk_size):
-        
+    def compute_mipmaps(res_um: tuple, size_xyz: tuple) -> tuple[
+        list[tuple[int, int, int]],
+        list[tuple[float, float, float]],
+        list[tuple[int, int, int]],
+    ]:
+        dtype_bytes = 2
+        target_chunk_bytes = 512 * 1024
+        min_dim_stop = 256
+        # Convert micrometers to nanometers (standard Neuroglancer unit)
+        res_nm = [round(r * 1000.0, 6) for r in res_um]
+        # Clean floats to ints when exact (e.g., 5.0 -> 5)
+        res_nm = [int(r) if r.is_integer() else r for r in res_nm]
+
+        vol_size = list(size_xyz)
+        scale_factor = [1, 1, 1]
+        step_factor = [1, 1, 1]
+        factors = [] 
+        resolutions = []
+        chunks = []
+        def get_chunk_size(current_res: list[float]) -> tuple[int, int, int]:
+            """Allocate chunk dimensions inversely proportional to voxel spacing
+
+                so physical chunk extents stay roughly cubic while hitting
+                target_chunk_bytes.
+                """
+            max_r = max(current_res)
+            # Finer resolution (smaller nm) gets a larger weight (e.g., 40/5 = 8.0)
+            weights = [max_r / r for r in current_res]
+
+            total_voxels = target_chunk_bytes // dtype_bytes
+            base = (total_voxels / math.prod(weights)) ** (1 / 3)
+
+            chunks = []
+            for w in weights:
+                raw_dim = base * w
+                # Snap to nearest power of 2 (clamped between 16 and 256)
+                pow2 = 2 ** round(math.log2(max(16, min(256, raw_dim))))
+                chunks.append(int(pow2))
+            return tuple(chunks)
+
+        mip_idx = 0
+
+        while True:
+            chunk_size = get_chunk_size(res_nm)
+
+            factors.append(tuple(step_factor))
+            resolutions.append(tuple(res_nm))
+            chunks.append(chunk_size)
+
+            # Stop when the largest dimension is small enough for a single overview load
+            if max(vol_size) <= min_dim_stop:
+                break
+
+            # Determine which axes to downsample by 2:
+            # Downsample axes whose current resolution is <= 1.5x the finest axis
+            # (so fine XY axes catch up to coarse Z before Z is downsampled).
+            finest_res = min(res_nm)
+            next_step = [
+                2 if (r <= finest_res * 1.5 and v > 1) else 1
+                for r, v in zip(res_nm, vol_size)
+            ]
+
+            # Safety fallback if no axis qualified
+            # if next_step ==:
+            #    break
+
+            step_factor = next_step
+            res_nm = [
+                int(r * s) if (r * s).is_integer() else round(r * s, 6)
+                for r, s in zip(res_nm, step_factor)
+            ]
+            scale_factor = [sc * st for sc, st in zip(scale_factor, step_factor)]
+            vol_size = [math.ceil(v / s) for v, s in zip(vol_size, step_factor)]
+            mip_idx += 1
+
+        return factors, resolutions, chunks
+
+    @staticmethod
+    def compute_mipmapsXXX(base_resolution, base_chunk_size):
+
         num_mips=100
         base_resolution = np.array(base_resolution, dtype=float)
         max_voxel_size=512.0
@@ -317,11 +383,11 @@ class NgPrecomputedMaker:
                 break
 
             # --- Compute chunk size (world-space balanced) ---
-            # Keep chunk size ~constant in microns        
-            #world_chunk = np.array(base_chunk_size) * base_resolution
-            #chunk = np.round(world_chunk / new_res).astype(int)
+            # Keep chunk size ~constant in microns
+            # world_chunk = np.array(base_chunk_size) * base_resolution
+            # chunk = np.round(world_chunk / new_res).astype(int)
             # Clamp chunk sizes to reasonable bounds
-            #chunk = np.clip(chunk, 16, 256)
+            # chunk = np.clip(chunk, 16, 256)
             chunks.append(base_chunk_size)
 
             # Store results
