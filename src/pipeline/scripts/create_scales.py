@@ -7,8 +7,6 @@ from typing import List, Tuple
 from PIL import Image
 Image.MAX_IMAGE_PIXELS = None
 
-import numpy as np
-from tifffile import tifffile
 PIPELINE_ROOT = Path("./src").absolute()
 sys.path.append(PIPELINE_ROOT.as_posix())
 
@@ -31,7 +29,6 @@ def _compute_chunk_size(res: List[float], size: List[int]) -> Tuple[int, int, in
     return tuple(chunk)
 
 
-
 def print_pyramid(factors, resolutions, chunks):
     print(f"{'Mip':<10} {'Factor':<30} {'Resolution (µm)':<30} {'Chunk'}")
     print("-" * 90)
@@ -39,16 +36,12 @@ def print_pyramid(factors, resolutions, chunks):
         print(f"{i:<10} {str(r):<30} {str(s):<30} {c}")
 
 
-import math
-
-
 def calculate_mip_pyramid(
     res_um: tuple[float, float, float],
     size_xyz: tuple[int, int, int],
     dtype_bytes: int = 2,
     target_chunk_bytes: int = 512 * 1024,
-    min_dim_stop: int = 256,
-) -> list[dict]:
+    min_dim_stop: int = 256) -> list[dict]:
     """Calculate Neuroglancer Precomputed mip levels for a 3D image stack.
 
     Args:
@@ -77,25 +70,26 @@ def calculate_mip_pyramid(
     step_factor = [1, 1, 1]
 
     def get_chunk_size(current_res: list[float]) -> tuple[int, int, int]:
-        """Pick power-of-2 chunk dimensions inversely proportional to resolution,
+            """Allocate chunk dimensions inversely proportional to voxel spacing
 
-        keeping total chunk memory close to target_chunk_bytes.
-        """
-        min_r = min(current_res)
-        # Relative voxel density along each axis
-        weights = [max(1.0, (min_r / r)) for r in current_res]
-        # Start from isotropic cube root and adjust by relative axis resolution
-        total_voxels = target_chunk_bytes // dtype_bytes
-        base = (total_voxels / math.prod(weights)) ** (1 / 3)
+            so physical chunk extents stay roughly cubic while hitting
+            target_chunk_bytes.
+            """
+            max_r = max(current_res)
+            # Finer resolution (smaller nm) gets a larger weight (e.g., 40/5 = 8.0)
+            weights = [max_r / r for r in current_res]
 
-        chunks = []
-        for w in weights:
-            # Snap to nearest power of 2 (clamped between 16 and 256)
-            raw_dim = base * w
-            pow2 = 2 ** round(math.log2(max(16, min(256, raw_dim))))
-            chunks.append(int(pow2))
-        return tuple(chunks)
+            total_voxels = target_chunk_bytes // dtype_bytes
+            base = (total_voxels / math.prod(weights)) ** (1 / 3)
 
+            chunks = []
+            for w in weights:
+                raw_dim = base * w
+                # Snap to nearest power of 2 (clamped between 16 and 256)
+                pow2 = 2 ** round(math.log2(max(16, min(256, raw_dim))))
+                chunks.append(int(pow2))
+            return tuple(chunks)
+    
     mips = []
     mip_idx = 0
 
@@ -154,6 +148,7 @@ if __name__ == "__main__":
     parser.add_argument("--animal", help="Enter the animal", required=True, type=str)
     parser.add_argument("--xy", help="xy resolution", required=True, type=float)
     parser.add_argument("--z", help="z resolution", required=True, type=float)
+    parser.add_argument("--scaling_factor", help="Scaling for the downsample", required=False, type=int, default=1)
     parser.add_argument(
         "--downsample",
         choices=["thumbnail", "full"],
@@ -166,8 +161,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     animal = args.animal
     downsample = args.downsample
-    x = args.xy
-    y = args.xy
+    scaling_factor = args.scaling_factor
+    x = args.xy * scaling_factor
+    y = args.xy * scaling_factor
     z = args.z
 
     resolution = [x, y, z]  # microns
@@ -186,6 +182,8 @@ if __name__ == "__main__":
     with Image.open(test_image_path) as test_image:
         nx, ny = test_image.size          #
     z_dim = len(files)
+    if z_dim < 5:
+        z_dim = 450
     del test_image  # Free memory
     print(f"Loaded test image: {files[0]} with shape ({nx}, {ny}) and z dimension {z_dim}")
     pyramid = calculate_mip_pyramid(res_um=(x, y, z), 
