@@ -312,7 +312,8 @@ class NumpyToNeuroglancer():
             progress_file = os.path.join(progress_dir, os.path.basename(infile))
         
             if os.path.exists(progress_file):
-                print(f"Section {index} has already been processed, skipping.")
+                if self.debug:
+                    print(f"Section {index} has already been processed, skipping.")
                 return
 
             img = read_image(infile)

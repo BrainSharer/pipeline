@@ -393,9 +393,6 @@ class Pipeline(
         print(f'Output: {self.output}')
         print(f'Progress: {self.progress_dir}')
         print(f'Rechunkme: {self.rechunkme_path}')
-        if os.path.exists(self.rechunkme_path):
-            print(f'Rechunkme path already exists: {self.rechunkme_path}')
-
         self.create_neuroglancer()
         self.create_downsamples()
         print(f'Finished {self.TASK_NEUROGLANCER}.')

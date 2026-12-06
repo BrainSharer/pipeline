@@ -109,6 +109,7 @@ class NgPrecomputedMaker:
         image_manager = ImageManager(self.input)
 
         factors, resolutions, chunks = self.compute_mipmaps(self.get_scales(), size_xyz=image_manager.volume_size)
+        base_resolution = resolutions[0]
         print(f'len factors={len(factors)} len resolutions={len(resolutions)} len chunks={len(chunks)}')
         factors.pop(0)  # remove the first factor since it corresponds to the original resolution
         resolutions.pop(0)  # remove the first resolution since it corresponds to the original resolution
@@ -126,7 +127,6 @@ class NgPrecomputedMaker:
             print(f"resolutions={resolutions}")
             print(f"chunks={chunks}")
             print(f'Number of channels {image_manager.num_channels}')
-            return
         cloudpath = f"file://{self.rechunkme_path}"
         self.fileLogger.logevent(f"Input DIR: {self.rechunkme_path}")
         self.fileLogger.logevent(f"Output DIR: {self.output}")
@@ -134,34 +134,39 @@ class NgPrecomputedMaker:
         tq = LocalTaskQueue(parallel=workers)
 
         print(f'Writing transfer task with {workers} workers')
-        # I have been having trouble with newer versions of cloud volume and the sharded transfer tasks.
-
-        if self.shard:
-            task = tc.create_image_shard_transfer_tasks(cloudpath, outpath, 
-                                                        chunk_size=chunks[0], 
-                                                        mip=0)
+        # Test for existing path of already transferred data
+        base_resolution_path = os.path.join(self.output, f"{base_resolution[0]}_{base_resolution[1]}_{base_resolution[2]}")
+        if os.path.exists(base_resolution_path):
+            print(f'Output path {base_resolution_path} already exists. Skipping transfer task.')
         else:
-            task = tc.create_transfer_tasks(cloudpath, 
-                                            dest_layer_path=outpath, 
-                                            max_mips=mips, 
-                                            chunk_size=chunks[0], 
-                                            mip=0, 
-                                            skip_downsamples=True)
 
-        print(f'Creating transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
+            if self.shard:
+                task = tc.create_image_shard_transfer_tasks(cloudpath, outpath, 
+                                                            chunk_size=chunks[0], 
+                                                            mip=0)
+            else:
+                task = tc.create_transfer_tasks(cloudpath, 
+                                                dest_layer_path=outpath, 
+                                                max_mips=mips, 
+                                                chunk_size=chunks[0], 
+                                                mip=0, 
+                                                skip_downsamples=True)
 
-        tq.insert(task)
-        tq.execute()
-        print('Finished transfer task')
+            print(f'Creating transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
+            tq.insert(task)
+            tq.execute()
+            print('Finished transfer task')
 
+        # hard coding chunks to 64
         for mip in range(0, mips):
             factor = factors[mip]
             resolution = resolutions[mip]
-            chunk_mip = chunks[mip]
-            try:
-                cv = CloudVolume(outpath, mip)
-            except Exception as e:
+            mip_path = os.path.join(self.output, f"{resolution[0]}_{resolution[1]}_{resolution[2]}")
+            if os.path.exists(mip_path):
+                print(f'Output path {mip_path} already exists. Skipping downsample task.')
                 continue
+            chunk_mip = (64,64,64)
+            cv = CloudVolume(outpath, mip)
             if self.shard:
                 task = tc.create_image_shard_downsample_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, factor=factor, chunk_size=chunk_mip)
             else:

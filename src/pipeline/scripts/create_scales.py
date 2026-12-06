@@ -148,6 +148,8 @@ if __name__ == "__main__":
     parser.add_argument("--animal", help="Enter the animal", required=True, type=str)
     parser.add_argument("--xy", help="xy resolution", required=True, type=float)
     parser.add_argument("--z", help="z resolution", required=True, type=float)
+    parser.add_argument("--bytes", help="bytes", required=False, type=int, default=512)
+    parser.add_argument("--stop", help="stop", required=False, type=int, default=512)
     parser.add_argument("--scaling_factor", help="Scaling for the downsample", required=False, type=int, default=1)
     parser.add_argument(
         "--downsample",
@@ -165,6 +167,8 @@ if __name__ == "__main__":
     x = args.xy * scaling_factor
     y = args.xy * scaling_factor
     z = args.z
+    bytes = args.bytes
+    stop = args.stop
 
     resolution = [x, y, z]  # microns
     # 5 nm x 5 nm x 40 nm = (0.005, 0.005, 0.040) micrometers
@@ -189,8 +193,8 @@ if __name__ == "__main__":
     pyramid = calculate_mip_pyramid(res_um=(x, y, z), 
                                     size_xyz=(nx, ny, z_dim), 
                                     dtype_bytes=2, 
-                                    target_chunk_bytes=512 * 1024, 
-                                    min_dim_stop=512//2) 
+                                    target_chunk_bytes=bytes * 1024, 
+                                    min_dim_stop=stop) 
     header = f"{'Mip':<4} | {'Resolution (nm)':<22} | {'Scale':<14} | {'Factor':<10} | {'Chunk Size':<16} | {'Volume Size':<22} | {'Total Chunks':>12}"
     print(header)
     print("-" * len(header))
