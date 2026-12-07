@@ -157,7 +157,6 @@ class NgPrecomputedMaker:
             tq.execute()
             print('Finished transfer task')
 
-        # hard coding chunks to 64
         for mip in range(0, mips):
             factor = factors[mip]
             resolution = resolutions[mip]
@@ -165,7 +164,7 @@ class NgPrecomputedMaker:
             if os.path.exists(mip_path):
                 print(f'Output path {mip_path} already exists. Skipping downsample task.')
                 continue
-            chunk_mip = (64,64,64)
+            chunk_mip = chunks[mip]
             cv = CloudVolume(outpath, mip)
             if self.shard:
                 task = tc.create_image_shard_downsample_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, factor=factor, chunk_size=chunk_mip)
