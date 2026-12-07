@@ -244,14 +244,15 @@ class NgPrecomputedMaker:
                 )
 
         # Compute base anisotropic chunk size for Mip 0 (e.g., (128, 128, 16))
-        anisotropic_chunk = get_initial_chunk_size(res_nm)
+        #anisotropic_chunk = get_initial_chunk_size(res_nm)
         # Compute isotropic cubic chunk size for once resolution becomes cubic (e.g., (64, 64, 64))
-        iso_dim = int(2 ** round(math.log2((target_chunk_bytes // dtype_bytes) ** (1 / 3))))
-        isotropic_chunk = (iso_dim, iso_dim, iso_dim)    
+        #iso_dim = int(2 ** round(math.log2((target_chunk_bytes // dtype_bytes) ** (1 / 3))))
+        #isotropic_chunk = (iso_dim, iso_dim, iso_dim)    
 
         mip_idx = 0
 
         while True:
+            """
             is_isotropic = (max(res_nm) / min(res_nm)) <= 1.5
             chunk_size = isotropic_chunk if is_isotropic else anisotropic_chunk
 
@@ -260,7 +261,8 @@ class NgPrecomputedMaker:
                 chunk_size = (64,64,64)
             else:
                 chunk_size = (128,128,16)
-
+            """
+            chunk_size = (64,64,64)
 
 
             factors.append(tuple(step_factor))
