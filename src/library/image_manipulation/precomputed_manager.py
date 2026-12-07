@@ -170,7 +170,7 @@ class NgPrecomputedMaker:
                 print(f'Output path {mip_path} already exists. Skipping downsample task.')
                 continue
             #chunk_mip = chunks[mip]
-            chunk_mip = (64,64,64)
+            chunk_mip = (64,64,16)
             try:
                 cv = CloudVolume(outpath, mip=mip)
             except Exception as e:
