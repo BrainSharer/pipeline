@@ -169,7 +169,8 @@ class NgPrecomputedMaker:
             if os.path.exists(mip_path):
                 print(f'Output path {mip_path} already exists. Skipping downsample task.')
                 continue
-            chunk_mip = chunks[mip]
+            #chunk_mip = chunks[mip]
+            chunk_mip = (64,64,64)
             try:
                 cv = CloudVolume(outpath, mip=mip)
             except Exception as e:
@@ -186,65 +187,7 @@ class NgPrecomputedMaker:
             tq.execute()
 
     @staticmethod
-    def compute_mipmapsAI(base_resolution, base_chunk):
-
-        """
-        Compute multiscale pyramid for Neuroglancer with:
-        - Continuous anisotropy correction
-        - Adaptive chunk sizing
-        - Max voxel size constraint
-        """
-        n_mips=100
-        base_resolution = np.array(base_resolution, dtype=float)
-        max_voxel_size=512.0
-        anisotropy_alpha=0.5
-
-        rx, ry, rz = base_resolution
-
-        resolutions = []
-        scales = []
-        chunks = []
-
-        current_res = np.array([rx, ry, rz], dtype=float)
-        current_scale = np.array([1.0, 1.0, 1.0])
-
-        for mip in range(n_mips):
-            # Stop if resolution too large
-            if np.max(current_res) > max_voxel_size:
-                break
-
-            resolutions.append(tuple(current_res))
-            scales.append(tuple(current_scale))
-
-            # --- Chunk size scaling ---
-            # Keep chunks ~constant physical size (~64–128 voxels)
-            scale_factor = current_res / np.array(base_resolution)
-            chunk = np.array(base_chunk) / scale_factor
-
-            # Clamp chunk sizes for efficiency
-            chunk = np.clip(chunk, 16, 128)
-            chunk = np.round(chunk).astype(int)
-
-            chunks.append(tuple(chunk))
-
-            # --- Compute next mip scale ---
-            rxy = (current_res[0] + current_res[1]) / 2.0
-            anisotropy = current_res[2] / rxy
-
-            # Smooth Z scaling
-            sz = np.clip(anisotropy ** anisotropy_alpha, 1.0, 2.0)
-
-            # Always downsample XY by 2
-            scale_step = np.array([2.0, 2.0, sz])
-
-            # Update
-            current_res = current_res * scale_step
-            current_scale = current_scale * scale_step
-
-        return resolutions, scales, chunks
-
-    @staticmethod
-    def is_isomorphic(resolution, tolerance=0.05):
+    def is_isomorphic(resolution, tolerance=1.5):
         """
         Determines if the x, y, and z resolutions are close to isomorphic.
         
