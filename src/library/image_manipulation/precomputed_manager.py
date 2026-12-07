@@ -180,11 +180,11 @@ class NgPrecomputedMaker:
                 task = tc.create_image_shard_downsample_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, factor=factor, chunk_size=chunk_mip)
             else:
                 task = tc.create_downsampling_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, compress=True, factor=factor, chunk_size=chunk_mip)
-            print(f'Created downsample task at mip={mip} factor={factor} with chunks={chunk_mip} resolution = {resolution} sharded={self.shard}')
-            print(f'\tOutput: {mip_path}')
 
             tq.insert(task)            
             tq.execute()
+            print(f'Created downsample task at mip={mip} factor={factor} with chunks={chunk_mip} resolution = {resolution} sharded={self.shard}')
+            print(f'\tOutput: {mip_path}')
 
     @staticmethod
     def is_isomorphic(resolution, tolerance=1.5):
