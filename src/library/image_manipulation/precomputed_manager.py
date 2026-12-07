@@ -89,17 +89,21 @@ class NgPrecomputedMaker:
         )
 
         ng.init_precomputed(self.rechunkme_path, image_manager.volume_size)
-        file_keys = []
-        for i, f in enumerate(image_manager.files):
-            filepath = os.path.join(self.input, f)
-            file_keys.append([i, filepath, self.progress_dir, False, 0, 0]) #added is_blank, height, width
+        # Test if we need to process images
+        progress_files = len(os.listdir(self.progress_dir))
+        input_files = len(os.listdir(self.input))
+        if progress_files != input_files:
+            file_keys = []
+            for i, f in enumerate(image_manager.files):
+                filepath = os.path.join(self.input, f)
+                file_keys.append([i, filepath, self.progress_dir, False, 0, 0]) #added is_blank, height, width
 
-        workers = self.get_nworkers()
-        if self.debug:
-            for file_key in file_keys:
-                ng.process_image(file_key=file_key)
-        else:
-            self.run_commands_concurrently(ng.process_image, file_keys, workers)
+            workers = self.get_nworkers()
+            if self.debug:
+                for file_key in file_keys:
+                    ng.process_image(file_key=file_key)
+            else:
+                self.run_commands_concurrently(ng.process_image, file_keys, workers)
         ng.precomputed_vol.cache.flush()
 
     def create_downsamples(self):
@@ -137,7 +141,7 @@ class NgPrecomputedMaker:
         # Test for existing path of already transferred data
         base_resolution_path = os.path.join(self.output, f"{base_resolution[0]}_{base_resolution[1]}_{base_resolution[2]}")
         if os.path.exists(base_resolution_path):
-            print(f'Output path {base_resolution_path} already exists. Skipping transfer task.')
+            print(f' Skipping transfer task: {base_resolution_path} already exists.')
         else:
 
             if self.shard:
@@ -157,6 +161,7 @@ class NgPrecomputedMaker:
             tq.execute()
             print('Finished transfer task')
 
+
         for mip in range(0, mips):
             factor = factors[mip]
             resolution = resolutions[mip]
@@ -165,12 +170,17 @@ class NgPrecomputedMaker:
                 print(f'Output path {mip_path} already exists. Skipping downsample task.')
                 continue
             chunk_mip = chunks[mip]
-            cv = CloudVolume(outpath, mip)
+            try:
+                cv = CloudVolume(outpath, mip=mip)
+            except Exception as e:
+                print(f"Error creating CloudVolume for mip {mip}: {e}")
+                continue
             if self.shard:
                 task = tc.create_image_shard_downsample_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, factor=factor, chunk_size=chunk_mip)
             else:
                 task = tc.create_downsampling_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, compress=True, factor=factor, chunk_size=chunk_mip)
-            print(f'Creating downsample task at mip={mip} factor={factor} with chunks={chunk_mip} resolution = {resolution} sharded={self.shard}')
+            print(f'Created downsample task at mip={mip} factor={factor} with chunks={chunk_mip} resolution = {resolution} sharded={self.shard}')
+            print(f'\tOutput: {mip_path}')
 
             tq.insert(task)            
             tq.execute()
