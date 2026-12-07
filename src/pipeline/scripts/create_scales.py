@@ -53,29 +53,15 @@ def calculate_mip_pyramid(
     vol_size = list(size_xyz)
     scale_factor = [1, 1, 1]
     step_factor = [1, 1, 1]
-    def get_initial_chunk_size(initial_res: list[float]) -> tuple[int, int, int]:
-            max_r = max(initial_res)
-            weights = [max_r / r for r in initial_res]
-            total_voxels = target_chunk_bytes // dtype_bytes
-            base = (total_voxels / math.prod(weights)) ** (1 / 3)
-            return tuple(
-                int(2 ** round(math.log2(max(16, min(256, base * w)))))
-                for w in weights
-            )
-
-    # Compute base anisotropic chunk size for Mip 0 (e.g., (128, 128, 16))
-    anisotropic_chunk = get_initial_chunk_size(res_nm)
-    # Compute isotropic cubic chunk size for once resolution becomes cubic (e.g., (64, 64, 64))
-    iso_dim = int(
-        2 ** round(math.log2((target_chunk_bytes // dtype_bytes) ** (1 / 3)))
-    )
-    isotropic_chunk = (iso_dim, iso_dim, iso_dim)    
     mips = []
     mip_idx = 0
 
     while True:
         is_isotropic = (max(res_nm) / min(res_nm)) <= 1.5
-        chunk_size = isotropic_chunk if is_isotropic else anisotropic_chunk
+        if is_isotropic:
+            chunk_size = (64,64,64)
+        else:
+            chunk_size = (128,128,16)
 
         chunks_per_axis = [
             math.ceil(v / c) for v, c in zip(vol_size, chunk_size)

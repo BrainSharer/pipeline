@@ -137,12 +137,12 @@ class NgPrecomputedMaker:
         workers =self.get_nworkers()
         tq = LocalTaskQueue(parallel=workers)
 
-        print(f'Writing transfer task with {workers} workers')
         # Test for existing path of already transferred data
         base_resolution_path = os.path.join(self.output, f"{base_resolution[0]}_{base_resolution[1]}_{base_resolution[2]}")
         if os.path.exists(base_resolution_path):
             print(f' Skipping transfer task: {base_resolution_path} already exists.')
         else:
+            print(f'Writing transfer task with {workers} workers')
 
             if self.shard:
                 task = tc.create_image_shard_transfer_tasks(cloudpath, outpath, 
@@ -156,21 +156,19 @@ class NgPrecomputedMaker:
                                                 mip=0, 
                                                 skip_downsamples=True)
 
-            print(f'Creating transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
             tq.insert(task)
             tq.execute()
+            print(f'Created transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
             print('Finished transfer task')
-
 
         for mip in range(0, mips):
             factor = factors[mip]
             resolution = resolutions[mip]
+            chunk_mip = chunks[mip]
             mip_path = os.path.join(self.output, f"{resolution[0]}_{resolution[1]}_{resolution[2]}")
             if os.path.exists(mip_path):
                 print(f'Output path {mip_path} already exists. Skipping downsample task.')
                 continue
-            #chunk_mip = chunks[mip]
-            chunk_mip = (64,64,16)
             try:
                 cv = CloudVolume(outpath, mip=mip)
             except Exception as e:
@@ -248,9 +246,7 @@ class NgPrecomputedMaker:
         # Compute base anisotropic chunk size for Mip 0 (e.g., (128, 128, 16))
         anisotropic_chunk = get_initial_chunk_size(res_nm)
         # Compute isotropic cubic chunk size for once resolution becomes cubic (e.g., (64, 64, 64))
-        iso_dim = int(
-            2 ** round(math.log2((target_chunk_bytes // dtype_bytes) ** (1 / 3)))
-        )
+        iso_dim = int(2 ** round(math.log2((target_chunk_bytes // dtype_bytes) ** (1 / 3))))
         isotropic_chunk = (iso_dim, iso_dim, iso_dim)    
 
         mip_idx = 0
@@ -258,6 +254,15 @@ class NgPrecomputedMaker:
         while True:
             is_isotropic = (max(res_nm) / min(res_nm)) <= 1.5
             chunk_size = isotropic_chunk if is_isotropic else anisotropic_chunk
+
+            is_isotropic = (max(res_nm) / min(res_nm)) <= 1.5
+            if is_isotropic:
+                chunk_size = (64,64,64)
+            else:
+                chunk_size = (128,128,16)
+
+
+
             factors.append(tuple(step_factor))
             resolutions.append(tuple(res_nm))
             chunks.append(chunk_size)
