@@ -283,32 +283,29 @@ class NgPrecomputedMaker:
         factors = [] 
         resolutions = []
         chunks = []
-        def get_chunk_size(current_res: list[float]) -> tuple[int, int, int]:
-            """Allocate chunk dimensions inversely proportional to voxel spacing
+        def get_initial_chunk_size(initial_res: list[float]) -> tuple[int, int, int]:
+                max_r = max(initial_res)
+                weights = [max_r / r for r in initial_res]
+                total_voxels = target_chunk_bytes // dtype_bytes
+                base = (total_voxels / math.prod(weights)) ** (1 / 3)
+                return tuple(
+                    int(2 ** round(math.log2(max(16, min(256, base * w)))))
+                    for w in weights
+                )
 
-                so physical chunk extents stay roughly cubic while hitting
-                target_chunk_bytes.
-                """
-            max_r = max(current_res)
-            # Finer resolution (smaller nm) gets a larger weight (e.g., 40/5 = 8.0)
-            weights = [max_r / r for r in current_res]
-
-            total_voxels = target_chunk_bytes // dtype_bytes
-            base = (total_voxels / math.prod(weights)) ** (1 / 3)
-
-            chunks = []
-            for w in weights:
-                raw_dim = base * w
-                # Snap to nearest power of 2 (clamped between 16 and 256)
-                pow2 = 2 ** round(math.log2(max(16, min(256, raw_dim))))
-                chunks.append(int(pow2))
-            return tuple(chunks)
+        # Compute base anisotropic chunk size for Mip 0 (e.g., (128, 128, 16))
+        anisotropic_chunk = get_initial_chunk_size(res_nm)
+        # Compute isotropic cubic chunk size for once resolution becomes cubic (e.g., (64, 64, 64))
+        iso_dim = int(
+            2 ** round(math.log2((target_chunk_bytes // dtype_bytes) ** (1 / 3)))
+        )
+        isotropic_chunk = (iso_dim, iso_dim, iso_dim)    
 
         mip_idx = 0
 
         while True:
-            chunk_size = get_chunk_size(res_nm)
-
+            is_isotropic = (max(res_nm) / min(res_nm)) <= 1.5
+            chunk_size = isotropic_chunk if is_isotropic else anisotropic_chunk
             factors.append(tuple(step_factor))
             resolutions.append(tuple(res_nm))
             chunks.append(chunk_size)
