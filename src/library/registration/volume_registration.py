@@ -103,10 +103,10 @@ class VolumeRegistration:
             self.fixed_path = os.path.join(self.registration_path, fixed)
             self.fixed_volume_path = os.path.join(self.fixed_path, f'{self.fixed}_{z_um}x{xy_um}x{xy_um}um_{orientation}.tif' )
             self.fixed_nii_path = os.path.join(self.fixed_path, f'{self.fixed}_{z_um}x{xy_um}x{xy_um}um_{orientation}.nii' )
-            self.neuroglancer_data_path = os.path.join(self.fileLocationManager.neuroglancer_data, f'{self.channel}_{self.fixed}_{z_um}x{xy_um}x{xy_um}um')
+            self.neuroglancer_data_path = os.path.join(self.fileLocationManager.neuroglancer_data, f'{self.channel}_{self.fixed}_{z_um}x{xy_um}x{xy_um}um_{orientation}')
             os.makedirs(self.fixed_path, exist_ok=True)
         else:
-            self.neuroglancer_data_path = os.path.join(self.fileLocationManager.neuroglancer_data, f'{self.channel}_{z_um}x{xy_um}x{xy_um}um')
+            self.neuroglancer_data_path = os.path.join(self.fileLocationManager.neuroglancer_data, f'{self.channel}_{z_um}x{xy_um}x{xy_um}um_{orientation}')
 
         self.report_status()
 
@@ -741,38 +741,39 @@ class VolumeRegistration:
         outpath = os.path.join(self.registration_path, f'{self.fixed}_{self.z_um}x{self.xy_um}x{self.xy_um}_{self.orientation}_padded.tif')
         write_image(outpath, volume.astype(dtype))
 
-    def create_precomputed(self):
+    def volume2precomputed(self):
         chunk = 64
         chunks = (chunk, chunk, chunk)
-        if self.fixed is None:
-            volumepath = os.path.join(self.registration_output, self.moving_nii_path)
+        if self.fixed is not None:
+            volume_path = self.register_volume
         else:
-            volumepath = self.registration_output + '.nii'
-        if not os.path.exists(volumepath):
-            print(f'{volumepath} does not exist, exiting.')
-            sys.exit()
-        else:
-            print(f'Creating precomputed from {volumepath}')
+            volume_path = self.moving_volume_path
 
-        if self.debug:
+        if os.path.exists(volume_path):
+            print(f'Loading volume from {volume_path}')
+            volume = read_image(volume_path)
+        else:
+            print(f"{volume_path} not found, exiting.")
             return
 
-        PRECOMPUTED = self.neuroglancer_data_path
-        if os.path.exists(PRECOMPUTED):
-            print(f'{PRECOMPUTED} exists, removing')
-            shutil.rmtree(PRECOMPUTED)
+        print(f'Loading volume with shape: {volume.shape}, dtype: {volume.dtype}')
+
+
+        print(f'Precomputed path {self.neuroglancer_data_path}')
+        if os.path.exists(self.neuroglancer_data_path):
+            print(f'{self.neuroglancer_data_path} exists, removing')
+            shutil.rmtree(self.neuroglancer_data_path)
 
         scale_xy = int(self.xy_um * 1000)
         scale_z = int(self.z_um * 1000)
         scales = (scale_xy, scale_xy, scale_z)
-        os.makedirs(PRECOMPUTED, exist_ok=True)
-        volume = read_image(volumepath)
-        #volume = volume.astype(np.uint8)
+        os.makedirs(self.neuroglancer_data_path, exist_ok=True)
+        volume = read_image(volume_path)
         volume = np.swapaxes(volume, 0, 2)
         num_channels = 1
         volume_size = volume.shape
         
-        print(f'volume shape={volume.shape} dtype={volume.dtype} creating at {PRECOMPUTED}')
+        print(f'volume shape={volume.shape} dtype={volume.dtype} creating at {self.neuroglancer_data_path}')
         #volume = normalize16(volume)
 
         ng = NumpyToNeuroglancer(
@@ -785,11 +786,11 @@ class VolumeRegistration:
             chunk_size=chunks,
         )
 
-        ng.init_precomputed(PRECOMPUTED, volume_size)
+        ng.init_precomputed(self.neuroglancer_data_path, volume_size)
         ng.precomputed_vol[:, :, :] = volume
         ng.precomputed_vol.cache.flush()
         tq = LocalTaskQueue(parallel=4)
-        cloudpath = f"file://{PRECOMPUTED}"
+        cloudpath = f"file://{self.neuroglancer_data_path}"
         tasks = tc.create_downsampling_tasks(cloudpath, num_mips=2)
         tq.insert(tasks)
         tq.execute()
@@ -1437,7 +1438,7 @@ class VolumeRegistration:
 
     def volume2tif(self):
         
-        output_dir = os.path.join(self.fileLocationManager.prep, self.channel, f'{self.z_um}x{self.xy_um}x{self.xy_um}um_sagittal')
+        output_dir = os.path.join(self.fileLocationManager.prep, self.channel, f'{self.z_um}x{self.xy_um}x{self.xy_um}um_{self.orientation}')
         if os.path.exists(output_dir):
             print(f"Output directory {output_dir} already exists. Removing.")
             shutil.rmtree(output_dir)
@@ -1464,7 +1465,7 @@ class VolumeRegistration:
             if lids > 75:
                 section = rescaler(section)
             else:
-                section = np.zeros_like(section, dtype=np.uint16)
+                section = np.zeros_like(section, dtype=volume.dtype)
 
             filepath = os.path.join(output_dir, f'{str(i).zfill(4)}.tif')
             write_image(filepath, section)

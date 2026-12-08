@@ -20,7 +20,7 @@ import zarr
 import SimpleITK as sitk
 import math
 from itertools import product
-from typing import Sequence, Tuple, Optional
+from typing import Sequence, Tuple
 from pathlib import Path
 from cloudvolume import CloudVolume
 from taskqueue.taskqueue import LocalTaskQueue

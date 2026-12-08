@@ -61,7 +61,7 @@ if __name__ == '__main__':
         "transformix_volume": volumeRegistration.transformix_volume,
         "transformix_points": volumeRegistration.transformix_points,
         "transformix_coms": volumeRegistration.transformix_coms,
-        "create_precomputed": volumeRegistration.create_precomputed,
+        "volume2precomputed": volumeRegistration.volume2precomputed,
         "status": volumeRegistration.check_status,
         "insert_points": volumeRegistration.insert_points,
         "fill_contours": volumeRegistration.fill_contours,

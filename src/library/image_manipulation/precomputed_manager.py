@@ -61,11 +61,12 @@ class NgPrecomputedMaker:
         """
         image_manager = ImageManager(self.input)
 
-        if self.downsample:
-            chunks = [image_manager.height, image_manager.width, 1]
-        else:
-            chunks = [image_manager.height//16, image_manager.width//16, 1] # 1796x984
+        #if self.downsample:
+        #    chunks = [image_manager.height, image_manager.width, 1]
+        #else:
+        #    chunks = [image_manager.height//16, image_manager.width//16, 1] # 1796x984
 
+        chunks = [image_manager.height, image_manager.width, 1]
         # test_dir(self.animal, self.input, self.section_count, self.downsample, same_size=True)
         scales = self.get_scales()
         scales = tuple(int(s*1000) for s in scales) # convert from microns to nanometers for neuroglancer
@@ -112,7 +113,7 @@ class NgPrecomputedMaker:
 
         image_manager = ImageManager(self.input)
 
-        factors, resolutions, chunks = self.compute_mipmaps(self.get_scales(), size_xyz=image_manager.volume_size)
+        factors, resolutions, chunks  = self.compute_mipmaps(self.get_scales(), size_xyz=image_manager.volume_size)
         base_resolution = resolutions[0]
         print(f'len factors={len(factors)} len resolutions={len(resolutions)} len chunks={len(chunks)}')
         factors.pop(0)  # remove the first factor since it corresponds to the original resolution
@@ -233,38 +234,12 @@ class NgPrecomputedMaker:
         factors = [] 
         resolutions = []
         chunks = []
-        def get_initial_chunk_size(initial_res: list[float]) -> tuple[int, int, int]:
-                max_r = max(initial_res)
-                weights = [max_r / r for r in initial_res]
-                total_voxels = target_chunk_bytes // dtype_bytes
-                base = (total_voxels / math.prod(weights)) ** (1 / 3)
-                return tuple(
-                    int(2 ** round(math.log2(max(16, min(256, base * w)))))
-                    for w in weights
-                )
-
-        # Compute base anisotropic chunk size for Mip 0 (e.g., (128, 128, 16))
-        #anisotropic_chunk = get_initial_chunk_size(res_nm)
-        # Compute isotropic cubic chunk size for once resolution becomes cubic (e.g., (64, 64, 64))
-        #iso_dim = int(2 ** round(math.log2((target_chunk_bytes // dtype_bytes) ** (1 / 3))))
-        #isotropic_chunk = (iso_dim, iso_dim, iso_dim)    
-
         mip_idx = 0
+        chunk_size = (64,64,64)
+        if size_xyz[2] < chunk_size[2]:
+            chunk_size = (chunk_size[0], chunk_size[1], size_xyz[2])
 
         while True:
-            """
-            is_isotropic = (max(res_nm) / min(res_nm)) <= 1.5
-            chunk_size = isotropic_chunk if is_isotropic else anisotropic_chunk
-
-            is_isotropic = (max(res_nm) / min(res_nm)) <= 1.5
-            if is_isotropic:
-                chunk_size = (64,64,64)
-            else:
-                chunk_size = (128,128,16)
-            """
-            chunk_size = (64,64,64)
-
-
             factors.append(tuple(step_factor))
             resolutions.append(tuple(res_nm))
             chunks.append(chunk_size)
