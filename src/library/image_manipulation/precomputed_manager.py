@@ -61,14 +61,11 @@ class NgPrecomputedMaker:
         """
         image_manager = ImageManager(self.input)
 
-        #if self.downsample:
-        #    chunks = [image_manager.height, image_manager.width, 1]
-        #else:
-        #    chunks = [image_manager.height//16, image_manager.width//16, 1] # 1796x984
+        if self.downsample:
+            chunks = [image_manager.height, image_manager.width, 1]
+        else:
+            chunks = [image_manager.height//16, image_manager.width//16, 1] # 1796x984
 
-        #chunks = [image_manager.height, image_manager.width, 1]
-        chunks = (256,256,16)
-        # test_dir(self.animal, self.input, self.section_count, self.downsample, same_size=True)
         scales = self.get_scales()
         scales = tuple(int(s*1000) for s in scales) # convert from microns to nanometers for neuroglancer
         print(f'scales={scales} scaling_factor={self.scaling_factor} downsample={self.downsample}')
@@ -148,7 +145,7 @@ class NgPrecomputedMaker:
 
             if self.shard:
                 task = tc.create_image_shard_transfer_tasks(cloudpath, outpath, 
-                                                            chunk_size=(256,256,16), 
+                                                            chunk_size=chunks[0], 
                                                             mip=0)
             else:
                 task = tc.create_transfer_tasks(cloudpath, 

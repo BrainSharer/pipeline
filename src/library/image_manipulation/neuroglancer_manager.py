@@ -135,6 +135,7 @@ class NumpyToNeuroglancer():
         :param starting_points: initial starting points
         :param progress_id: progress ID
         """
+        # Each shard spans 2048 x 2048 x 64 voxels (8 x 8 x 4 = 256 chunks = 512 MiB raw)
 
         info = CloudVolume.create_new_info(
             num_channels=self.num_channels,

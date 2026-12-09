@@ -9,16 +9,17 @@ import tifffile
 
 # --- CONFIGURATION ---
 DOWNSAMPLE_FACTOR = 1  # 1 = no downsampling, 2 = 2x downsampling, etc.
-TIFF_DIR = "/net/birdstore/Active_Atlas_Data/data_root/pipeline_data/DK37/preps/C1/full_aligned"
-OUTPUT_PATH = "file:///data/pipeline_tmp/DK37/C1_rechunkme_aligned"
-RESOLUTION_NM = [325, 325, 20000]  # [X, Y, Z] resolution in nm
-CHUNK_SIZE = (256, 256, 16)
-WRITE_TILE_XY = 4096  # 4096x4096x16 block = 256 chunks per task
+TIFF_DIR = "/net/birdstore/Active_Atlas_Data/data_root/pipeline_data/DK37/preps/C1/thumbnail_aligned"
+OUTPUT_PATH = "file:///data/pipeline_tmp/DK37/C1T_rechunkme_aligned"
+RESOLUTION_NM = [10400, 10400, 20000]  # [X, Y, Z] resolution in nm
+CHUNK_SIZE = (256//32, 256/32, 16)
+WRITE_TILE_XY = 4096//32  # 4096x4096x16 block = 256 chunks per task
 NUM_WORKERS = 10  # Leaves 2 cores free for OS/filesystem I/O
 ENCODING = "gzip"
 _SLAB_BUFFER = None
 _Z_START = 0
 _Z_END = 0
+vol = CloudVolume(OUTPUT_PATH, parallel=False, progress=False)
 
 def _natural_sort_key(path: str):
     """Sort slice_2.tif before slice_10.tif."""
@@ -36,7 +37,6 @@ def _read_single_tiff(path: str) -> np.ndarray:
 def _write_xy_tile(args: tuple[int, int, int, int]) -> int:
     """Write one chunk-aligned 4096x4096x16 sub-block to CloudVolume."""
     x0, x1, y0, y1 = args
-    vol = CloudVolume(OUTPUT_PATH, parallel=False, progress=False)
 
     # _SLAB_BUFFER is (Z, Y, X); CloudVolume expects (X, Y, Z)
     sub_xyz = np.transpose(_SLAB_BUFFER[:, y0:y1, x0:x1], (2, 1, 0))
@@ -50,8 +50,7 @@ def main():
     ctx = mp.get_context("fork")
 
     tiff_files = sorted(
-        glob.glob(os.path.join(TIFF_DIR, "*.tif"))
-        + glob.glob(os.path.join(TIFF_DIR, "*.tiff")),
+        glob.glob(os.path.join(TIFF_DIR, "*.tif")),
         key=_natural_sort_key,
     )
     if not tiff_files:
@@ -67,10 +66,8 @@ def main():
 
     num_slices = len(tiff_files)
     volume_size = (width, height, num_slices)
-    print(
-        f"Volume: X={width}, Y={height}, Z={num_slices}, dtype={dtype}"
-        f" ({num_slices} files)"
-    )
+    print(f"Volume: X={width}, Y={height}, Z={num_slices}, dtype={dtype}"
+        f" ({num_slices} files)")
 
     # Initialize CloudVolume Mip 0
     info = CloudVolume.create_new_info(
@@ -111,7 +108,6 @@ def main():
                 for idx, path in enumerate(slab_paths)
             }
             for fut in as_completed(future_to_idx):
-                print(f'do we get here? {type(fut)}')
                 idx = future_to_idx[fut]
                 _SLAB_BUFFER[idx] = fut.result()
 
@@ -126,11 +122,12 @@ def main():
                 writer_pool.submit(_write_xy_tile, tile) for tile in xy_tiles
             ]
             for fut in as_completed(futures):
-                print(type(fut))
+                pass
 
         # Free slab memory before next iteration
         _SLAB_BUFFER = None
 
+    vol.cache.flush()
     print("\nMip 0 ingestion complete!")
 
 
