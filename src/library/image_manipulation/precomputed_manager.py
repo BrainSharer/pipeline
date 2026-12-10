@@ -1,8 +1,8 @@
+import json
 import math
 import os
 import sys
-from packaging.version import Version
-import cloudvolume
+from itertools import groupby
 from cloudvolume import CloudVolume
 from taskqueue.taskqueue import LocalTaskQueue
 import igneous.task_creation as tc
@@ -136,6 +136,7 @@ class NgPrecomputedMaker:
         workers =self.get_nworkers()
         tq = LocalTaskQueue(parallel=workers)
 
+        """
         # Test for existing path of already transferred data
         base_resolution_path = os.path.join(self.output, f"{base_resolution[0]}_{base_resolution[1]}_{base_resolution[2]}")
         if os.path.exists(base_resolution_path):
@@ -144,9 +145,7 @@ class NgPrecomputedMaker:
             print(f'Writing transfer task with {workers} workers')
 
             if self.shard:
-                task = tc.create_image_shard_transfer_tasks(cloudpath, outpath, 
-                                                            chunk_size=chunks[0], 
-                                                            mip=0)
+                task = tc.create_image_shard_transfer_tasks(cloudpath, outpath,  chunk_size=chunks[0], mip=0)
             else:
                 task = tc.create_transfer_tasks(cloudpath, 
                                                 dest_layer_path=outpath, 
@@ -182,6 +181,76 @@ class NgPrecomputedMaker:
             tq.execute()
             print(f'Created downsample task at mip={mip} factor={factor} with chunks={chunk_mip} resolution = {resolution} sharded={self.shard}')
             print(f'\tOutput: {mip_path}')
+        """
+        #src_cv = CloudVolume(cloudpath, mip=0)
+        #size_xyz = tuple(int(d) for d in src_cv.volume_size)
+        max_mips_per_batch=1
+        batches = self._split_runs(factors, max_mips_per_batch=max_mips_per_batch)
+
+        print(f"Planned step factors ({len(factors)} mips): {factors}")
+        print(f"Batched downsample passes: {batches}\n")
+        print('chunks at 0th mip:', chunks[0])
+
+
+        # --- STEP 1: Initial Sharded Transfer (Mip 0) ---
+        #task = tc.create_image_shard_transfer_tasks(cloudpath, outpath,  chunk_size=chunks[0], mip=0)
+        print("Step 1: Creating and executing sharded transfer tasks for Mip 0...")
+        task = tc.create_image_shard_transfer_tasks(cloudpath, outpath, chunk_size=(64,64,64), mip=0)
+        tq.insert(task)
+        tq.execute()
+
+        # Preserve Mip 0's exact sharding metadata in case older Igneous versions alter it
+        local_out = outpath.replace("file://", "")
+        info_path = os.path.join(local_out, "info")
+        mip0_sharding = None
+        if os.path.exists(info_path):
+            with open(info_path, "r") as f:
+                mip0_sharding = json.load(f)["scales"][0].get("sharding")
+
+        # --- STEP 2: Batched Sharded Downsampling (Mips 1..N) ---
+        current_mip = 0
+        for idx, (factor, num_mips) in enumerate(batches, start=1):
+            print(f"Step 2.{idx}: Downsampling Mip {current_mip} -> "
+                f"Mip {current_mip + num_mips} (factor={factor}, num_mips={num_mips})...")
+            cv = CloudVolume(outpath, mip=current_mip)
+            ds_tasks = tc.create_image_shard_downsample_tasks(
+                cv.layer_cloudpath,
+                mip=current_mip,
+                num_mips=num_mips,
+                factor=factor,
+                chunk_size=(64,64,64),
+            )
+            tq.insert(ds_tasks)
+            tq.execute()
+
+            # Verify Mip 0 sharding metadata wasn't overwritten during downsample
+            if mip0_sharding and os.path.exists(info_path):
+                with open(info_path, "r") as f:
+                    info = json.load(f)
+                if info["scales"][0].get("sharding") != mip0_sharding:
+                    info["scales"][0]["sharding"] = mip0_sharding
+                    with open(info_path, "w") as f:
+                        json.dump(info, f, indent=2)
+
+            current_mip += num_mips
+
+        print(f"\nComplete! Sharded pyramid built through Mip {current_mip} at {outpath}")
+
+
+    @staticmethod
+    def _split_runs(factors: list[tuple[int, int, int]], max_mips_per_batch: int = 4,) -> list[tuple[tuple[int, int, int], int]]:
+        """Group consecutive identical factors and cap each batch at max_mips_per_batch
+
+        to keep Igneous worker memory usage predictable.
+        """
+        batches = []
+        for factor, group in groupby(factors, key=tuple):
+            run_len = sum(1 for _ in group)
+            while run_len > 0:
+                batch_len = min(run_len, max_mips_per_batch)
+                batches.append((factor, batch_len))
+                run_len -= batch_len
+        return batches
 
     @staticmethod
     def is_isomorphic(resolution, tolerance=1.5):
