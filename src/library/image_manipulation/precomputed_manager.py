@@ -135,9 +135,8 @@ class NgPrecomputedMaker:
         self.fileLogger.logevent(f"Output DIR: {self.output}")
         workers =self.get_nworkers()
         tq = LocalTaskQueue(parallel=workers)
-
-        """
         # Test for existing path of already transferred data
+        """
         base_resolution_path = os.path.join(self.output, f"{base_resolution[0]}_{base_resolution[1]}_{base_resolution[2]}")
         if os.path.exists(base_resolution_path):
             print(f' Skipping transfer task: {base_resolution_path} already exists.')
@@ -158,6 +157,7 @@ class NgPrecomputedMaker:
             tq.execute()
             print(f'Created transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
             print('Finished transfer task')
+
 
         for mip in range(0, mips):
             factor = factors[mip]
@@ -181,76 +181,152 @@ class NgPrecomputedMaker:
             tq.execute()
             print(f'Created downsample task at mip={mip} factor={factor} with chunks={chunk_mip} resolution = {resolution} sharded={self.shard}')
             print(f'\tOutput: {mip_path}')
+
+        print(f"\nComplete! Sharded pyramid built through Mip {mips} at {outpath}")
+        exit(1)
         """
-        #src_cv = CloudVolume(cloudpath, mip=0)
-        #size_xyz = tuple(int(d) for d in src_cv.volume_size)
-        max_mips_per_batch=1
-        batches = self._split_runs(factors, max_mips_per_batch=max_mips_per_batch)
+        def calculate_downsample_factors(
+            res_um: tuple[float, float, float],
+            size_xyz: tuple[int, int, int],
+            min_dim_stop: int = 256,
+        ) -> list[tuple[int, int, int]]:
+            """Compute per-mip step factors ((2,2,1) until isotropic, then (2,2,2))."""
+            res_nm = [round(r * 1000.0, 6) for r in res_um]
+            vol_size = list(size_xyz)
+            factors: list[tuple[int, int, int]] = []
 
-        print(f"Planned step factors ({len(factors)} mips): {factors}")
-        print(f"Batched downsample passes: {batches}\n")
-        print('chunks at 0th mip:', chunks[0])
+            while max(vol_size) > min_dim_stop:
+                finest_res = min(res_nm)
+                step = tuple(
+                    2 if (r <= finest_res * 1.5 and v > 1) else 1
+                    for r, v in zip(res_nm, vol_size)
+                )
+                if all(s == 1 for s in step):
+                    break
 
+                factors.append(step)
+                res_nm = [round(r * s, 6) for r, s in zip(res_nm, step)]
+                vol_size = [math.ceil(v / s) for v, s in zip(vol_size, step)]
 
-        # --- STEP 1: Initial Sharded Transfer (Mip 0) ---
-        #task = tc.create_image_shard_transfer_tasks(cloudpath, outpath,  chunk_size=chunks[0], mip=0)
-        print("Step 1: Creating and executing sharded transfer tasks for Mip 0...")
-        task = tc.create_image_shard_transfer_tasks(cloudpath, outpath, chunk_size=(64,64,64), mip=0)
-        tq.insert(task)
-        tq.execute()
+            return factors
 
-        # Preserve Mip 0's exact sharding metadata in case older Igneous versions alter it
+        def _split_runs_safe(
+            factors: list[tuple[int, int, int]],
+            initial_size: tuple[int, int, int],
+            chunk_size: tuple[int, int, int] = (64, 64, 64),
+            max_mips_per_batch: int = 4,
+        ) -> list[tuple[tuple[int, int, int], int]]:
+            """Group consecutive identical factors while shrinking batch size on small mips
+
+            so edge bounding boxes never trigger CloudVolume AlignmentError.
+            """
+            batches = []
+            vol_size = list(initial_size)
+
+            for factor, group in groupby(factors, key=tuple):
+                run_len = sum(1 for _ in group)
+                while run_len > 0:
+                    chosen_len = 1
+                    for candidate in range(min(run_len, max_mips_per_batch), 0, -1):
+                        req_align = [
+                            c * (f**candidate) for c, f in zip(chunk_size, factor)
+                        ]
+                        if all(v >= req * 2 for v, req in zip(vol_size, req_align)):
+                            chosen_len = candidate
+                            break
+
+                    batches.append((factor, chosen_len))
+                    for _ in range(chosen_len):
+                        vol_size = [math.ceil(v / f) for v, f in zip(vol_size, factor)]
+                    run_len -= chosen_len
+
+            return batches
+
+        def _snapshot_sharding(info_path: str) -> dict[int, dict]:
+            """Read current per-mip sharding dicts from info JSON."""
+            if not os.path.exists(info_path):
+                return {}
+            with open(info_path, "r") as f:
+                info = json.load(f)
+            return {
+                i: scale["sharding"]
+                for i, scale in enumerate(info.get("scales", []))
+                if "sharding" in scale
+            }
+
+        def _restore_existing_sharding(info_path: str, saved_sharding: dict[int, dict]):
+            """Ensure previously created mips keep the exact sharding metadata their .shard files were written with."""
+            if not saved_sharding or not os.path.exists(info_path):
+                return
+            with open(info_path, "r") as f:
+                info = json.load(f)
+
+            changed = False
+            for mip_idx, shard_cfg in saved_sharding.items():
+                if mip_idx < len(info["scales"]):
+                    if info["scales"][mip_idx].get("sharding") != shard_cfg:
+                        info["scales"][mip_idx]["sharding"] = shard_cfg
+                        changed = True
+
+            if changed:
+                with open(info_path, "w") as f:
+                    json.dump(info, f, indent=2)
+        """Done with inline functions"""
+        src_cv = CloudVolume(cloudpath, mip=0)
+        chunk_size = (64, 64, 64)
+        res_um = self.get_scales()
+        min_dim_stop = 256
+        max_mips_per_batch = 4        
+        size_xyz = tuple(int(d) for d in src_cv.volume_size)
+        factors = calculate_downsample_factors(res_um, size_xyz, min_dim_stop)
+        batches = _split_runs_safe(
+            factors, size_xyz, chunk_size, max_mips_per_batch
+        )
+
         local_out = outpath.replace("file://", "")
         info_path = os.path.join(local_out, "info")
-        mip0_sharding = None
-        if os.path.exists(info_path):
-            with open(info_path, "r") as f:
-                mip0_sharding = json.load(f)["scales"][0].get("sharding")
 
-        # --- STEP 2: Batched Sharded Downsampling (Mips 1..N) ---
+        # 1. Transfer Mip 0 (Igneous computes optimal shard_bits automatically)
+        print("Step 1: Transferring Mip 0 to sharded Precomputed...")
+        xfer_tasks = tc.create_image_shard_transfer_tasks(
+            cloudpath,
+            outpath,
+            chunk_size=chunk_size,
+            mip=0,
+        )
+        tq.insert(xfer_tasks)
+        tq.execute()
+
+        # Lock in Mip 0's sharding config immediately after shards are written
+        saved_sharding = _snapshot_sharding(info_path)
+
+        # 2. Downsample in aligned batches
         current_mip = 0
         for idx, (factor, num_mips) in enumerate(batches, start=1):
-            print(f"Step 2.{idx}: Downsampling Mip {current_mip} -> "
-                f"Mip {current_mip + num_mips} (factor={factor}, num_mips={num_mips})...")
+            print(
+                f"Step 2.{idx}: Downsampling Mip {current_mip} -> "
+                f"Mip {current_mip + num_mips} (factor={factor}, num_mips={num_mips})..."
+            )
             cv = CloudVolume(outpath, mip=current_mip)
             ds_tasks = tc.create_image_shard_downsample_tasks(
                 cv.layer_cloudpath,
                 mip=current_mip,
                 num_mips=num_mips,
                 factor=factor,
-                chunk_size=(64,64,64),
+                chunk_size=chunk_size,
             )
             tq.insert(ds_tasks)
             tq.execute()
 
-            # Verify Mip 0 sharding metadata wasn't overwritten during downsample
-            if mip0_sharding and os.path.exists(info_path):
-                with open(info_path, "r") as f:
-                    info = json.load(f)
-                if info["scales"][0].get("sharding") != mip0_sharding:
-                    info["scales"][0]["sharding"] = mip0_sharding
-                    with open(info_path, "w") as f:
-                        json.dump(info, f, indent=2)
+            # Protect all previously written mips from having their sharding metadata altered,
+            # then snapshot the newly created mips as well
+            _restore_existing_sharding(info_path, saved_sharding)
+            saved_sharding = _snapshot_sharding(info_path)
 
             current_mip += num_mips
 
-        print(f"\nComplete! Sharded pyramid built through Mip {current_mip} at {outpath}")
+        print(f"\nDone! Built sharded pyramid through Mip {current_mip}.")        
 
-
-    @staticmethod
-    def _split_runs(factors: list[tuple[int, int, int]], max_mips_per_batch: int = 4,) -> list[tuple[tuple[int, int, int], int]]:
-        """Group consecutive identical factors and cap each batch at max_mips_per_batch
-
-        to keep Igneous worker memory usage predictable.
-        """
-        batches = []
-        for factor, group in groupby(factors, key=tuple):
-            run_len = sum(1 for _ in group)
-            while run_len > 0:
-                batch_len = min(run_len, max_mips_per_batch)
-                batches.append((factor, batch_len))
-                run_len -= batch_len
-        return batches
 
     @staticmethod
     def is_isomorphic(resolution, tolerance=1.5):
