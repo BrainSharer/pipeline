@@ -157,7 +157,8 @@ class NgPrecomputedMaker:
         for mip in range(0, mips):
             factor_mip = factors[mip]
             resolution_mip = resolutions[mip]
-            chunk_mip = chunks[mip]
+            #chunk_mip = chunks[mip]
+            chunk_mip = (64,64,64)
             mip_path = os.path.join(self.output, f"{resolution_mip[0]}_{resolution_mip[1]}_{resolution_mip[2]}")
             if os.path.exists(mip_path):
                 print(f'Output path {mip_path} already exists. Skipping downsample task.')
