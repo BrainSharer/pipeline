@@ -125,10 +125,12 @@ class NgPrecomputedMaker:
 
         np.set_printoptions(legacy="1.25")
         print(f'Resolution: {self.get_scales()}')
-        print(f"resolutions={resolutions}")
-        print(f'Factors={factors}')
-        print(f"chunks={chunks}")
         print(f'Number of channels {image_manager.num_channels}')
+        print(f"{'Mip':<10} {'Factor':<30} {'Resolution (µm)':<30} {'Chunk':<30} {'Is ISO':<30}")
+        print("-" * 120)
+        for i, (r, s, c) in enumerate(zip(factors, resolutions, chunks)):
+            is_iso = self.is_isomorphic(resolution=s)
+            print(f"{i:<10} {str(r):<30} {str(s):<30} {str(c):<30} {str(is_iso):<30}")
 
         cloudpath = f"file://{self.rechunkme_path}"
         self.fileLogger.logevent(f"Input DIR: {self.rechunkme_path}")
@@ -143,7 +145,7 @@ class NgPrecomputedMaker:
             print(f'Writing transfer task with {workers} workers')
 
             if self.shard:
-                task = tc.create_image_shard_transfer_tasks(cloudpath, outpath,  chunk_size=(128,128,16), mip=0)
+                task = tc.create_image_shard_transfer_tasks(cloudpath, outpath,  chunk_size=chunks[0], mip=0)
             else:
                 task = tc.create_transfer_tasks(cloudpath, dest_layer_path=outpath, max_mips=mips, chunk_size=chunks[0], mip=0, skip_downsamples=True)
 
@@ -173,7 +175,6 @@ class NgPrecomputedMaker:
             print(f'\tOutput: {mip_path}')
 
         print(f"\nComplete! pyramid built through Mip {mips} at {outpath}")
-        exit(1)
 
 
     @staticmethod
