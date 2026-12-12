@@ -105,6 +105,39 @@ class NgPrecomputedMaker:
                 self.run_commands_concurrently(ng.process_image, file_keys, workers)
         ng.precomputed_vol.cache.flush()
 
+    @staticmethod
+    def _snapshot_sharding(info_path: str) -> dict[int, dict]:
+        """Read current per-mip sharding dicts from info JSON."""
+        if not os.path.exists(info_path):
+            return {}
+        with open(info_path, "r") as f:
+            info = json.load(f)
+        return {
+            i: scale["sharding"]
+            for i, scale in enumerate(info.get("scales", []))
+            if "sharding" in scale
+        }
+
+    @staticmethod
+    def _restore_existing_sharding(info_path: str, saved_sharding: dict[int, dict]):
+        """Ensure previously created mips keep the exact sharding metadata their .shard files were written with."""
+        if not saved_sharding or not os.path.exists(info_path):
+            return
+        with open(info_path, "r") as f:
+            info = json.load(f)
+
+        changed = False
+        for mip_idx, shard_cfg in saved_sharding.items():
+            if mip_idx < len(info["scales"]):
+                if info["scales"][mip_idx].get("sharding") != shard_cfg:
+                    info["scales"][mip_idx]["sharding"] = shard_cfg
+                    changed = True
+
+        if changed:
+            with open(info_path, "w") as f:
+                json.dump(info, f, indent=2)
+
+
     def create_downsamples(self):
         """Downsamples the neuroglancer cloudvolume this step is needed to make the files viewable in neuroglancer
         """
@@ -154,26 +187,50 @@ class NgPrecomputedMaker:
             print(f'Created transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
             print('\tFinished transfer task\n')
 
-        for mip in range(0, mips):
-            factor_mip = factors[mip]
-            resolution_mip = resolutions[mip]
-            #chunk_mip = chunks[mip]
-            chunk_mip = (64,64,64)
-            mip_path = os.path.join(self.output, f"{resolution_mip[0]}_{resolution_mip[1]}_{resolution_mip[2]}")
-            if os.path.exists(mip_path):
-                print(f'Output path {mip_path} already exists. Skipping downsample task.')
-                continue
-            try:
-                cv = CloudVolume(outpath, mip=mip)
-            except Exception as e:
-                print(f"Error creating CloudVolume for mip {mip}: {e}")
-                continue
-            task = tc.create_downsampling_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, compress=True, factor=factor_mip, chunk_size=chunk_mip)
+        if self.shard:
+            local_out = outpath.replace("file://", "")
+            info_path = os.path.join(local_out, "info")
+            # Lock in Mip 0's sharding config immediately after shards are written
+            saved_sharding = self._snapshot_sharding(info_path)
+            chunk_size = (64,64,64)
+            for mip, factor in enumerate(factors):
+                    cv = CloudVolume(outpath, mip=mip)
+                    ds_tasks = tc.create_image_shard_downsample_tasks(
+                        cv.layer_cloudpath,
+                        mip=mip,
+                        num_mips=1,
+                        factor=factor,
+                        chunk_size=chunk_size
+                    )
+                    tq.insert(ds_tasks)
+                    tq.execute()
+                    # Protect all previously written mips from having their sharding metadata altered,
+                    # then snapshot the newly created mips as well
+                    self._restore_existing_sharding(info_path, saved_sharding)
+                    saved_sharding = self._snapshot_sharding(info_path)
 
-            tq.insert(task)            
-            tq.execute()
-            print(f'Created downsample task at mip={mip} factor={factor_mip} with chunks={chunk_mip} resolution = {resolution_mip} sharded={self.shard}')
-            print(f'\tOutput: {mip_path}')
+
+        else:
+            for mip in range(0, mips):
+                factor_mip = factors[mip]
+                resolution_mip = resolutions[mip]
+                #chunk_mip = chunks[mip]
+                chunk_mip = (64,64,64)
+                mip_path = os.path.join(self.output, f"{resolution_mip[0]}_{resolution_mip[1]}_{resolution_mip[2]}")
+                if os.path.exists(mip_path):
+                    print(f'Output path {mip_path} already exists. Skipping downsample task.')
+                    continue
+                try:
+                    cv = CloudVolume(outpath, mip=mip)
+                except Exception as e:
+                    print(f"Error creating CloudVolume for mip {mip}: {e}")
+                    continue
+                task = tc.create_downsampling_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, compress=True, factor=factor_mip, chunk_size=chunk_mip)
+
+                tq.insert(task)            
+                tq.execute()
+                print(f'Created downsample task at mip={mip} factor={factor_mip} with chunks={chunk_mip} resolution = {resolution_mip} sharded={self.shard}')
+                print(f'\tOutput: {mip_path}')
 
         print(f"\nComplete! pyramid built through Mip {mips} at {outpath}")
 
