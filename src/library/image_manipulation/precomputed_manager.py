@@ -172,13 +172,14 @@ class NgPrecomputedMaker:
         tq = LocalTaskQueue(parallel=workers)
         # Test for existing path of already transferred data
         base_resolution_path = os.path.join(self.output, f"{base_resolution[0]}_{base_resolution[1]}_{base_resolution[2]}")
+        chunk_size = (64,64,64)
         if os.path.exists(base_resolution_path):
             print(f' Skipping transfer task: {base_resolution_path} already exists.')
         else:
             print(f'Writing transfer task with {workers} workers')
 
             if self.shard:
-                task = tc.create_image_shard_transfer_tasks(cloudpath, outpath,  chunk_size=chunks[0], mip=0)
+                task = tc.create_image_shard_transfer_tasks(cloudpath, outpath,  chunk_size=chunk_size, mip=0)
             else:
                 task = tc.create_transfer_tasks(cloudpath, dest_layer_path=outpath, max_mips=mips, chunk_size=chunks[0], mip=0, skip_downsamples=True)
 
@@ -192,7 +193,6 @@ class NgPrecomputedMaker:
             info_path = os.path.join(local_out, "info")
             # Lock in Mip 0's sharding config immediately after shards are written
             saved_sharding = self._snapshot_sharding(info_path)
-            chunk_size = (64,64,64)
             for mip, factor in enumerate(factors):
                     cv = CloudVolume(outpath, mip=mip)
                     ds_tasks = tc.create_image_shard_downsample_tasks(
