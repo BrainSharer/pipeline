@@ -123,20 +123,19 @@ class NgPrecomputedMaker:
             print(f"DIR {self.rechunkme_path} does not exist, exiting.")
             sys.exit()
 
-        if self.debug or len(chunks) == 0:
-            np.set_printoptions(legacy="1.25")
-            print(f'Resolution: {self.get_scales()}')
-            print(f"factors={factors}")
-            print(f"resolutions={resolutions}")
-            print(f"chunks={chunks}")
-            print(f'Number of channels {image_manager.num_channels}')
+        np.set_printoptions(legacy="1.25")
+        print(f'Resolution: {self.get_scales()}')
+        print(f"resolutions={resolutions}")
+        print(f'Factors={factors}')
+        print(f"chunks={chunks}")
+        print(f'Number of channels {image_manager.num_channels}')
+
         cloudpath = f"file://{self.rechunkme_path}"
         self.fileLogger.logevent(f"Input DIR: {self.rechunkme_path}")
         self.fileLogger.logevent(f"Output DIR: {self.output}")
         workers =self.get_nworkers()
         tq = LocalTaskQueue(parallel=workers)
         # Test for existing path of already transferred data
-        """
         base_resolution_path = os.path.join(self.output, f"{base_resolution[0]}_{base_resolution[1]}_{base_resolution[2]}")
         if os.path.exists(base_resolution_path):
             print(f' Skipping transfer task: {base_resolution_path} already exists.')
@@ -144,26 +143,20 @@ class NgPrecomputedMaker:
             print(f'Writing transfer task with {workers} workers')
 
             if self.shard:
-                task = tc.create_image_shard_transfer_tasks(cloudpath, outpath,  chunk_size=chunks[0], mip=0)
+                task = tc.create_image_shard_transfer_tasks(cloudpath, outpath,  chunk_size=(128,128,16), mip=0)
             else:
-                task = tc.create_transfer_tasks(cloudpath, 
-                                                dest_layer_path=outpath, 
-                                                max_mips=mips, 
-                                                chunk_size=chunks[0], 
-                                                mip=0, 
-                                                skip_downsamples=True)
+                task = tc.create_transfer_tasks(cloudpath, dest_layer_path=outpath, max_mips=mips, chunk_size=chunks[0], mip=0, skip_downsamples=True)
 
             tq.insert(task)
             tq.execute()
             print(f'Created transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
-            print('Finished transfer task')
-
+            print('\tFinished transfer task\n')
 
         for mip in range(0, mips):
-            factor = factors[mip]
-            resolution = resolutions[mip]
+            factor_mip = factors[mip]
+            resolution_mip = resolutions[mip]
             chunk_mip = chunks[mip]
-            mip_path = os.path.join(self.output, f"{resolution[0]}_{resolution[1]}_{resolution[2]}")
+            mip_path = os.path.join(self.output, f"{resolution_mip[0]}_{resolution_mip[1]}_{resolution_mip[2]}")
             if os.path.exists(mip_path):
                 print(f'Output path {mip_path} already exists. Skipping downsample task.')
                 continue
@@ -172,160 +165,15 @@ class NgPrecomputedMaker:
             except Exception as e:
                 print(f"Error creating CloudVolume for mip {mip}: {e}")
                 continue
-            if self.shard:
-                task = tc.create_image_shard_downsample_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, factor=factor, chunk_size=chunk_mip)
-            else:
-                task = tc.create_downsampling_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, compress=True, factor=factor, chunk_size=chunk_mip)
+            task = tc.create_downsampling_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, compress=True, factor=factor_mip, chunk_size=chunk_mip)
 
             tq.insert(task)            
             tq.execute()
-            print(f'Created downsample task at mip={mip} factor={factor} with chunks={chunk_mip} resolution = {resolution} sharded={self.shard}')
+            print(f'Created downsample task at mip={mip} factor={factor_mip} with chunks={chunk_mip} resolution = {resolution_mip} sharded={self.shard}')
             print(f'\tOutput: {mip_path}')
 
-        print(f"\nComplete! Sharded pyramid built through Mip {mips} at {outpath}")
+        print(f"\nComplete! pyramid built through Mip {mips} at {outpath}")
         exit(1)
-        """
-        def calculate_downsample_factors(
-            res_um: tuple[float, float, float],
-            size_xyz: tuple[int, int, int],
-            min_dim_stop: int = 256,
-        ) -> list[tuple[int, int, int]]:
-            """Compute per-mip step factors ((2,2,1) until isotropic, then (2,2,2))."""
-            res_nm = [round(r * 1000.0, 6) for r in res_um]
-            vol_size = list(size_xyz)
-            factors: list[tuple[int, int, int]] = []
-
-            while max(vol_size) > min_dim_stop:
-                finest_res = min(res_nm)
-                step = tuple(
-                    2 if (r <= finest_res * 1.5 and v > 1) else 1
-                    for r, v in zip(res_nm, vol_size)
-                )
-                if all(s == 1 for s in step):
-                    break
-
-                factors.append(step)
-                res_nm = [round(r * s, 6) for r, s in zip(res_nm, step)]
-                vol_size = [math.ceil(v / s) for v, s in zip(vol_size, step)]
-
-            return factors
-
-        def _split_runs_safe(
-            factors: list[tuple[int, int, int]],
-            initial_size: tuple[int, int, int],
-            chunk_size: tuple[int, int, int] = (64, 64, 64),
-            max_mips_per_batch: int = 4,
-        ) -> list[tuple[tuple[int, int, int], int]]:
-            """Group consecutive identical factors while shrinking batch size on small mips
-
-            so edge bounding boxes never trigger CloudVolume AlignmentError.
-            """
-            batches = []
-            vol_size = list(initial_size)
-
-            for factor, group in groupby(factors, key=tuple):
-                run_len = sum(1 for _ in group)
-                while run_len > 0:
-                    chosen_len = 1
-                    for candidate in range(min(run_len, max_mips_per_batch), 0, -1):
-                        req_align = [
-                            c * (f**candidate) for c, f in zip(chunk_size, factor)
-                        ]
-                        if all(v >= req * 2 for v, req in zip(vol_size, req_align)):
-                            chosen_len = candidate
-                            break
-
-                    batches.append((factor, chosen_len))
-                    for _ in range(chosen_len):
-                        vol_size = [math.ceil(v / f) for v, f in zip(vol_size, factor)]
-                    run_len -= chosen_len
-
-            return batches
-
-        def _snapshot_sharding(info_path: str) -> dict[int, dict]:
-            """Read current per-mip sharding dicts from info JSON."""
-            if not os.path.exists(info_path):
-                return {}
-            with open(info_path, "r") as f:
-                info = json.load(f)
-            return {
-                i: scale["sharding"]
-                for i, scale in enumerate(info.get("scales", []))
-                if "sharding" in scale
-            }
-
-        def _restore_existing_sharding(info_path: str, saved_sharding: dict[int, dict]):
-            """Ensure previously created mips keep the exact sharding metadata their .shard files were written with."""
-            if not saved_sharding or not os.path.exists(info_path):
-                return
-            with open(info_path, "r") as f:
-                info = json.load(f)
-
-            changed = False
-            for mip_idx, shard_cfg in saved_sharding.items():
-                if mip_idx < len(info["scales"]):
-                    if info["scales"][mip_idx].get("sharding") != shard_cfg:
-                        info["scales"][mip_idx]["sharding"] = shard_cfg
-                        changed = True
-
-            if changed:
-                with open(info_path, "w") as f:
-                    json.dump(info, f, indent=2)
-        """Done with inline functions"""
-        src_cv = CloudVolume(cloudpath, mip=0)
-        chunk_size = (64, 64, 64)
-        res_um = self.get_scales()
-        min_dim_stop = 256
-        max_mips_per_batch = 4        
-        size_xyz = tuple(int(d) for d in src_cv.volume_size)
-        factors = calculate_downsample_factors(res_um, size_xyz, min_dim_stop)
-        batches = _split_runs_safe(
-            factors, size_xyz, chunk_size, max_mips_per_batch
-        )
-
-        local_out = outpath.replace("file://", "")
-        info_path = os.path.join(local_out, "info")
-
-        # 1. Transfer Mip 0 (Igneous computes optimal shard_bits automatically)
-        print("Step 1: Transferring Mip 0 to sharded Precomputed...")
-        xfer_tasks = tc.create_image_shard_transfer_tasks(
-            cloudpath,
-            outpath,
-            chunk_size=chunk_size,
-            mip=0,
-        )
-        tq.insert(xfer_tasks)
-        tq.execute()
-
-        # Lock in Mip 0's sharding config immediately after shards are written
-        saved_sharding = _snapshot_sharding(info_path)
-
-        # 2. Downsample in aligned batches
-        current_mip = 0
-        for idx, (factor, num_mips) in enumerate(batches, start=1):
-            print(
-                f"Step 2.{idx}: Downsampling Mip {current_mip} -> "
-                f"Mip {current_mip + num_mips} (factor={factor}, num_mips={num_mips})..."
-            )
-            cv = CloudVolume(outpath, mip=current_mip)
-            ds_tasks = tc.create_image_shard_downsample_tasks(
-                cv.layer_cloudpath,
-                mip=current_mip,
-                num_mips=num_mips,
-                factor=factor,
-                chunk_size=chunk_size,
-            )
-            tq.insert(ds_tasks)
-            tq.execute()
-
-            # Protect all previously written mips from having their sharding metadata altered,
-            # then snapshot the newly created mips as well
-            _restore_existing_sharding(info_path, saved_sharding)
-            saved_sharding = _snapshot_sharding(info_path)
-
-            current_mip += num_mips
-
-        print(f"\nDone! Built sharded pyramid through Mip {current_mip}.")        
 
 
     @staticmethod
@@ -357,8 +205,126 @@ class NgPrecomputedMaker:
 
         return relative_diff <= tolerance
 
+
+
+
     @staticmethod
-    def compute_mipmaps(res_um: tuple, size_xyz: tuple) -> tuple[
+    def compute_mipmaps(
+        res_um: tuple[float, float, float],
+        size_xyz: tuple[int, int, int],
+        dtype_bytes: int = 2,
+        target_chunk_bytes: int = 512 * 1024,
+        min_dim_stop: int = 256,
+    ) -> tuple[
+        list[tuple[int | float, int | float, int | float]],
+        list[tuple[int, int, int]],
+        list[tuple[int, int, int]],
+    ]:
+        """Calculate Neuroglancer Precomputed resolutions, step factors, and chunks per mip.
+
+        Args:
+            res_um: (x, y, z) voxel resolution in micrometers (e.g., (0.005, 0.005,
+            0.040)).
+            volume_size: (x, y, z) volume dimensions in voxels/slices.
+            dtype_bytes: Bytes per voxel (2 for uint16, 1 for uint8).
+            target_chunk_bytes: Target raw chunk size in bytes (default 512 KiB).
+            min_dim_stop: Stop adding mips once the largest volume axis is <= this
+            threshold.
+
+        Returns:
+            `(resolutions, factors, chunks)`:
+            - `resolutions`: (x, y, z) resolution in nanometers for each mip.
+            - `factors`: (x, y, z) step factor from each mip to the next.
+            - `chunks`: (x, y, z) dynamically sized chunk dimensions for each mip.
+        """
+
+        def _clean_num(val: float) -> int | float:
+            rounded = round(float(val), 6)
+            return int(rounded) if rounded.is_integer() else rounded
+
+
+        def compute_chunk_size(
+            res_nm: list[int | float],
+            vol_size: list[int],
+            dtype_bytes: int = 2,
+            target_chunk_bytes: int = 512 * 1024,
+            min_chunk: int = 16,
+            max_chunk: int = 256,
+        ) -> tuple[int, int, int]:
+            """Compute power-of-2 (x, y, z) chunk dimensions for a single mip level.
+
+            Allocates more voxels along finer-resolution axes so chunks cover roughly
+            cubic physical extents, caps dimensions to the remaining volume size at high
+            mips, and keeps uncompressed chunk memory near `target_chunk_bytes`.
+            """
+            max_r = max(res_nm)
+            weights = [max_r / r for r in res_nm]
+            target_voxels = max(1, target_chunk_bytes // dtype_bytes)
+            base = (target_voxels / math.prod(weights)) ** (1 / 3)
+
+            ideal = [base * w for w in weights]
+            chunks: list[int] = []
+
+            for dim, v in zip(ideal, vol_size):
+                # Prevent top-mip chunks from exceeding the volume's remaining extent
+                vol_cap = 2 ** math.ceil(math.log2(max(min_chunk, v)))
+                upper = min(max_chunk, vol_cap)
+                clamped = max(min_chunk, min(upper, dim))
+                chunks.append(int(2 ** round(math.log2(clamped))))
+
+            # Keep total chunk size within 1.5x of target_chunk_bytes after power-of-2 rounding
+            while math.prod(chunks) * dtype_bytes > target_chunk_bytes * 1.5:
+                # Break ties toward coarser-resolution axes so symmetric X/Y dimensions stay equal
+                best_axis = max(
+                    range(3),
+                    key=lambda i: (round(chunks[i] / ideal[i], 6), res_nm[i])
+                    if chunks[i] > min_chunk
+                    else (-1, -1),
+                )
+                if chunks[best_axis] <= min_chunk:
+                    break
+                chunks[best_axis] //= 2
+
+            return tuple(chunks)
+
+
+        current_res = [_clean_num(r * 1000.0) for r in res_um]
+        current_size = list(size_xyz)
+
+        resolutions: list[tuple[int | float, int | float, int | float]] = [
+            tuple(current_res)
+        ]
+        factors: list[tuple[int, int, int]] = []
+        chunks: list[tuple[int, int, int]] = [
+            compute_chunk_size(
+                current_res, current_size, dtype_bytes, target_chunk_bytes
+            )
+        ]
+
+        while max(current_size) > min_dim_stop:
+            finest_res = min(current_res)
+            step = tuple(
+                2 if (r <= finest_res * 1.5 and v > 1) else 1
+                for r, v in zip(current_res, current_size)
+            )
+            if all(s == 1 for s in step):
+                break
+
+            factors.append(step)
+            current_res = [_clean_num(r * s) for r, s in zip(current_res, step)]
+            current_size = [math.ceil(v / s) for v, s in zip(current_size, step)]
+
+            resolutions.append(tuple(current_res))
+            current_chunk_size = compute_chunk_size( current_res, current_size, dtype_bytes, target_chunk_bytes)
+            chunks.append(current_chunk_size)
+
+        factors.append((2,2,2))
+        return factors, resolutions, chunks
+
+
+
+    @staticmethod
+    def compute_mipmapsV0(res_um: tuple, size_xyz: tuple) -> tuple[
         list[tuple[int, int, int]],
         list[tuple[float, float, float]],
         list[tuple[int, int, int]],
@@ -378,14 +344,18 @@ class NgPrecomputedMaker:
         resolutions = []
         chunks = []
         mip_idx = 0
-        chunk_size = (64,64,64)
+        chunk_size = (128, 128,16)
         if size_xyz[2] < chunk_size[2]:
             chunk_size = (chunk_size[0], chunk_size[1], size_xyz[2])
 
         while True:
             factors.append(tuple(step_factor))
             resolutions.append(tuple(res_nm))
-            chunks.append(chunk_size)
+
+            if step_factor[2] == 1:
+                chunks.append(chunk_size)
+            else:
+                chunks.append((64,64,64))
 
             # Stop when the largest dimension is small enough for a single overview load
             if max(vol_size) <= min_dim_stop:
