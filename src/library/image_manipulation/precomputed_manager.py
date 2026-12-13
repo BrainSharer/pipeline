@@ -172,7 +172,7 @@ class NgPrecomputedMaker:
         tq = LocalTaskQueue(parallel=workers)
         # Test for existing path of already transferred data
         base_resolution_path = os.path.join(self.output, f"{base_resolution[0]}_{base_resolution[1]}_{base_resolution[2]}")
-        chunk_size = (64,64,64)
+        chunk_size = (64,64,64) # chunks need to be locked for sharding
         if os.path.exists(base_resolution_path):
             print(f' Skipping transfer task: {base_resolution_path} already exists.')
         else:
@@ -214,8 +214,7 @@ class NgPrecomputedMaker:
             for mip in range(0, mips):
                 factor_mip = factors[mip]
                 resolution_mip = resolutions[mip]
-                #chunk_mip = chunks[mip]
-                chunk_mip = (64,64,64)
+                chunk_mip = chunks[mip]
                 mip_path = os.path.join(self.output, f"{resolution_mip[0]}_{resolution_mip[1]}_{resolution_mip[2]}")
                 if os.path.exists(mip_path):
                     print(f'Output path {mip_path} already exists. Skipping downsample task.')
