@@ -194,20 +194,28 @@ class NgPrecomputedMaker:
             # Lock in Mip 0's sharding config immediately after shards are written
             saved_sharding = self._snapshot_sharding(info_path)
             for mip, factor in enumerate(factors):
-                    cv = CloudVolume(outpath, mip=mip)
-                    ds_tasks = tc.create_image_shard_downsample_tasks(
-                        cv.layer_cloudpath,
-                        mip=mip,
-                        num_mips=1,
-                        factor=factor,
-                        chunk_size=chunk_size
-                    )
-                    tq.insert(ds_tasks)
-                    tq.execute()
-                    # Protect all previously written mips from having their sharding metadata altered,
-                    # then snapshot the newly created mips as well
-                    self._restore_existing_sharding(info_path, saved_sharding)
-                    saved_sharding = self._snapshot_sharding(info_path)
+                resolution_mip = resolutions[mip]
+                mip_path = os.path.join(self.output, f"{resolution_mip[0]}_{resolution_mip[1]}_{resolution_mip[2]}")
+                if os.path.exists(mip_path):
+                    print(f'Output path {mip_path} already exists. Skipping downsample task.')
+                    continue
+
+                print(f'Creating downsample at mip={mip}, factor={factor} chunk_size={chunk_size}')
+                cv = CloudVolume(outpath, mip=mip)
+                ds_tasks = tc.create_image_shard_downsample_tasks(
+                    cv.layer_cloudpath,
+                    mip=mip,
+                    num_mips=1,
+                    factor=factor,
+                    chunk_size=chunk_size
+                )
+                tq.insert(ds_tasks)
+                tq.execute()
+                print(f'\tOutput={mip_path}')
+                # Protect all previously written mips from having their sharding metadata altered,
+                # then snapshot the newly created mips as well
+                self._restore_existing_sharding(info_path, saved_sharding)
+                saved_sharding = self._snapshot_sharding(info_path)
 
 
         else:
@@ -306,8 +314,8 @@ class NgPrecomputedMaker:
             vol_size: list[int],
             dtype_bytes: int = 2,
             target_chunk_bytes: int = 512 * 1024,
-            min_chunk: int = 16,
-            max_chunk: int = 256,
+            min_chunk: int = 64,
+            max_chunk: int = 128,
         ) -> tuple[int, int, int]:
             """Compute power-of-2 (x, y, z) chunk dimensions for a single mip level.
 

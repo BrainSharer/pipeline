@@ -183,7 +183,8 @@ if __name__ == "__main__":
     if z_dim < 5:
         z_dim = 450
     del test_image  # Free memory
-    volume_size_xyz = (nx,ny,z_dim)
+    #volume_size_xyz = (nx,ny,z_dim)
+    volume_size_xyz = (17321, 15481, 2942)
     print(f"Loaded test image: {files[0]} with shape ({nx}, {ny}) and z dimension {z_dim} size_xyz={volume_size_xyz}")
     resolutions, factors, chunks = calculate_mip_specs(
         res_um=resolution,
