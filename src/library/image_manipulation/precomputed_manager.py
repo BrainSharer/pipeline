@@ -144,12 +144,9 @@ class NgPrecomputedMaker:
 
         image_manager = ImageManager(self.input)
 
-        factors, resolutions, chunks  = self.compute_mipmaps(self.get_scales(), size_xyz=image_manager.volume_size)
+        factors, resolutions, chunks  = self.compute_mipmaps(self.get_scales(), image_manager.volume_size)
         base_resolution = resolutions[0]
         print(f'len factors={len(factors)} len resolutions={len(resolutions)} len chunks={len(chunks)}')
-        factors.pop(0)  # remove the first factor since it corresponds to the original resolution
-        resolutions.pop(0)  # remove the first resolution since it corresponds to the original resolution
-        chunks.pop(0)  # remove the first chunk size since it corresponds to the original resolution
         mips = len(factors)  # number of downsampled levels to create (excluding the original)
         outpath = f"file://{self.output}"
         if not os.path.exists(self.rechunkme_path):
@@ -164,7 +161,6 @@ class NgPrecomputedMaker:
         for i, (r, s, c) in enumerate(zip(factors, resolutions, chunks)):
             is_iso = self.is_isomorphic(resolution=s)
             print(f"{i:<10} {str(r):<30} {str(s):<30} {str(c):<30} {str(is_iso):<30}")
-
         cloudpath = f"file://{self.rechunkme_path}"
         self.fileLogger.logevent(f"Input DIR: {self.rechunkme_path}")
         self.fileLogger.logevent(f"Output DIR: {self.output}")
@@ -187,38 +183,47 @@ class NgPrecomputedMaker:
             tq.execute()
             print(f'Created transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
             print('\tFinished transfer task\n')
-
+        ################################
+        # Snapshot Mip 0's sharding metadata so single-mip downsample calls cannot alter its shard_bits
         if self.shard:
             local_out = outpath.replace("file://", "")
             info_path = os.path.join(local_out, "info")
-            # Lock in Mip 0's sharding config immediately after shards are written
-            saved_sharding = self._snapshot_sharding(info_path)
-            for mip, factor in enumerate(factors):
-                resolution_mip = resolutions[mip]
-                mip_path = os.path.join(self.output, f"{resolution_mip[0]}_{resolution_mip[1]}_{resolution_mip[2]}")
-                if os.path.exists(mip_path):
-                    print(f'Output path {mip_path} already exists. Skipping downsample task.')
-                    continue
+            with open(info_path, "r") as f:
+                saved_sharding = {
+                    i: scale["sharding"]
+                    for i, scale in enumerate(json.load(f).get("scales", []))
+                    if "sharding" in scale
+                }
 
-                print(f'Creating downsample at mip={mip}, factor={factor} chunk_size={chunk_size}')
+            for mip, factor in enumerate(factors):
+                target_chunk = chunks[mip + 1]
+                print(f"Downsampling Mip {mip} -> Mip {mip + 1} | factor={factor} chunk_size={target_chunk}")
+
                 cv = CloudVolume(outpath, mip=mip)
-                ds_tasks = tc.create_image_shard_downsample_tasks(
+                tasks = tc.create_image_shard_downsample_tasks(
                     cv.layer_cloudpath,
                     mip=mip,
                     num_mips=1,
                     factor=factor,
-                    chunk_size=chunk_size
+                    chunk_size=target_chunk,
                 )
-                tq.insert(ds_tasks)
+                tq.insert(tasks)
                 tq.execute()
-                print(f'\tOutput={mip_path}')
-                # Protect all previously written mips from having their sharding metadata altered,
-                # then snapshot the newly created mips as well
-                self._restore_existing_sharding(info_path, saved_sharding)
-                saved_sharding = self._snapshot_sharding(info_path)
 
-
+                # Preserve previously written mips' sharding configs and snapshot the newly created mip
+                with open(info_path, "r") as f:
+                    info = json.load(f)
+                changed = False
+                for m_idx, shard_cfg in saved_sharding.items():
+                    if info["scales"][m_idx].get("sharding") != shard_cfg:
+                        info["scales"][m_idx]["sharding"] = shard_cfg
+                        changed = True
+                if changed:
+                    with open(info_path, "w") as f:
+                        json.dump(info, f, indent=2)
+                saved_sharding[mip + 1] = info["scales"][mip + 1].get("sharding")
         else:
+            # No sharding, create a zillion gz files instead
             for mip in range(0, mips):
                 factor_mip = factors[mip]
                 resolution_mip = resolutions[mip]
@@ -271,13 +276,18 @@ class NgPrecomputedMaker:
 
         return relative_diff <= tolerance
 
+    #    res_um: tuple[float, float, float],
+    #    size_xyz: tuple[int, int, int],
+
+
+
 
 
 
     @staticmethod
     def compute_mipmaps(
         res_um: tuple[float, float, float],
-        size_xyz: tuple[int, int, int],
+        volume_size: tuple[int, int, int],
         dtype_bytes: int = 2,
         target_chunk_bytes: int = 512 * 1024,
         min_dim_stop: int = 256,
@@ -286,86 +296,19 @@ class NgPrecomputedMaker:
         list[tuple[int, int, int]],
         list[tuple[int, int, int]],
     ]:
-        """Calculate Neuroglancer Precomputed resolutions, step factors, and chunks per mip.
-
-        Args:
-            res_um: (x, y, z) voxel resolution in micrometers (e.g., (0.005, 0.005,
-            0.040)).
-            volume_size: (x, y, z) volume dimensions in voxels/slices.
-            dtype_bytes: Bytes per voxel (2 for uint16, 1 for uint8).
-            target_chunk_bytes: Target raw chunk size in bytes (default 512 KiB).
-            min_dim_stop: Stop adding mips once the largest volume axis is <= this
-            threshold.
-
-        Returns:
-            `(resolutions, factors, chunks)`:
-            - `resolutions`: (x, y, z) resolution in nanometers for each mip.
-            - `factors`: (x, y, z) step factor from each mip to the next.
-            - `chunks`: (x, y, z) dynamically sized chunk dimensions for each mip.
-        """
-
-        def _clean_num(val: float) -> int | float:
-            rounded = round(float(val), 6)
-            return int(rounded) if rounded.is_integer() else rounded
-
-
-        def compute_chunk_size(
-            res_nm: list[int | float],
-            vol_size: list[int],
-            dtype_bytes: int = 2,
-            target_chunk_bytes: int = 512 * 1024,
-            min_chunk: int = 64,
-            max_chunk: int = 128,
-        ) -> tuple[int, int, int]:
-            """Compute power-of-2 (x, y, z) chunk dimensions for a single mip level.
-
-            Allocates more voxels along finer-resolution axes so chunks cover roughly
-            cubic physical extents, caps dimensions to the remaining volume size at high
-            mips, and keeps uncompressed chunk memory near `target_chunk_bytes`.
-            """
-            max_r = max(res_nm)
-            weights = [max_r / r for r in res_nm]
-            target_voxels = max(1, target_chunk_bytes // dtype_bytes)
-            base = (target_voxels / math.prod(weights)) ** (1 / 3)
-
-            ideal = [base * w for w in weights]
-            chunks: list[int] = []
-
-            for dim, v in zip(ideal, vol_size):
-                # Prevent top-mip chunks from exceeding the volume's remaining extent
-                vol_cap = 2 ** math.ceil(math.log2(max(min_chunk, v)))
-                upper = min(max_chunk, vol_cap)
-                clamped = max(min_chunk, min(upper, dim))
-                chunks.append(int(2 ** round(math.log2(clamped))))
-
-            # Keep total chunk size within 1.5x of target_chunk_bytes after power-of-2 rounding
-            while math.prod(chunks) * dtype_bytes > target_chunk_bytes * 1.5:
-                # Break ties toward coarser-resolution axes so symmetric X/Y dimensions stay equal
-                best_axis = max(
-                    range(3),
-                    key=lambda i: (round(chunks[i] / ideal[i], 6), res_nm[i])
-                    if chunks[i] > min_chunk
-                    else (-1, -1),
-                )
-                if chunks[best_axis] <= min_chunk:
-                    break
-                chunks[best_axis] //= 2
-
-            return tuple(chunks)
-
-
+        """Calculate Neuroglancer Precomputed resolutions, step factors, and chunks per mip."""
         current_res = [_clean_num(r * 1000.0) for r in res_um]
-        current_size = list(size_xyz)
+        current_size = list(volume_size)
+
+        mip0_chunk = compute_chunk_size(
+            current_res, current_size, dtype_bytes, target_chunk_bytes
+        )
 
         resolutions: list[tuple[int | float, int | float, int | float]] = [
             tuple(current_res)
         ]
         factors: list[tuple[int, int, int]] = []
-        chunks: list[tuple[int, int, int]] = [
-            compute_chunk_size(
-                current_res, current_size, dtype_bytes, target_chunk_bytes
-            )
-        ]
+        chunks: list[tuple[int, int, int]] = [mip0_chunk]
 
         while max(current_size) > min_dim_stop:
             finest_res = min(current_res)
@@ -381,148 +324,69 @@ class NgPrecomputedMaker:
             current_size = [math.ceil(v / s) for v, s in zip(current_size, step)]
 
             resolutions.append(tuple(current_res))
-            current_chunk_size = compute_chunk_size( current_res, current_size, dtype_bytes, target_chunk_bytes)
-            chunks.append(current_chunk_size)
-
-        factors.append((2,2,2))
-        return factors, resolutions, chunks
-
-
-
-    @staticmethod
-    def compute_mipmapsV0(res_um: tuple, size_xyz: tuple) -> tuple[
-        list[tuple[int, int, int]],
-        list[tuple[float, float, float]],
-        list[tuple[int, int, int]],
-    ]:
-        dtype_bytes = 2
-        target_chunk_bytes = 512 * 1024
-        min_dim_stop = 256
-        # Convert micrometers to nanometers (standard Neuroglancer unit)
-        res_nm = [round(r * 1000.0, 6) for r in res_um]
-        # Clean floats to ints when exact (e.g., 5.0 -> 5)
-        res_nm = [int(r) if r.is_integer() else r for r in res_nm]
-
-        vol_size = list(size_xyz)
-        scale_factor = [1, 1, 1]
-        step_factor = [1, 1, 1]
-        factors = [] 
-        resolutions = []
-        chunks = []
-        mip_idx = 0
-        chunk_size = (128, 128,16)
-        if size_xyz[2] < chunk_size[2]:
-            chunk_size = (chunk_size[0], chunk_size[1], size_xyz[2])
-
-        while True:
-            factors.append(tuple(step_factor))
-            resolutions.append(tuple(res_nm))
-
-            if step_factor[2] == 1:
-                chunks.append(chunk_size)
-            else:
-                chunks.append((64,64,64))
-
-            # Stop when the largest dimension is small enough for a single overview load
-            if max(vol_size) <= min_dim_stop:
-                break
-
-            # Determine which axes to downsample by 2:
-            # Downsample axes whose current resolution is <= 1.5x the finest axis
-            # (so fine XY axes catch up to coarse Z before Z is downsampled).
-            finest_res = min(res_nm)
-            next_step = [
-                2 if (r <= finest_res * 1.5 and v > 1) else 1
-                for r, v in zip(res_nm, vol_size)
-            ]
-
-            # Safety fallback if no axis qualified
-            # if next_step ==:
-            #    break
-
-            step_factor = next_step
-            res_nm = [
-                int(r * s) if (r * s).is_integer() else round(r * s, 6)
-                for r, s in zip(res_nm, step_factor)
-            ]
-            scale_factor = [sc * st for sc, st in zip(scale_factor, step_factor)]
-            vol_size = [math.ceil(v / s) for v, s in zip(vol_size, step_factor)]
-            mip_idx += 1
+            chunks.append(
+                compute_chunk_size(
+                    current_res,
+                    current_size,
+                    dtype_bytes,
+                    target_chunk_bytes,
+                    prev_chunk=chunks[-1],
+                )
+            )
 
         return factors, resolutions, chunks
 
-    @staticmethod
-    def compute_mipmapsXXX(base_resolution, base_chunk_size):
+def _clean_num(val: float) -> int | float:
+  rounded = round(float(val), 6)
+  return int(rounded) if rounded.is_integer() else rounded
 
-        num_mips=100
-        base_resolution = np.array(base_resolution, dtype=float)
-        max_voxel_size=512.0
-        isomorphic = NgPrecomputedMaker.is_isomorphic(base_resolution)
-        if isomorphic:
-            factors = [(2,2,2)]
-        else:
-            factors = [(2,2,1)]
 
-        chunks = []
+def compute_chunk_size(
+    res_nm: list[int | float],
+    vol_size: list[int],
+    dtype_bytes: int = 2,
+    target_chunk_bytes: int = 512 * 1024,
+    min_chunk: int = 16,
+    max_chunk: int = 256,
+    prev_chunk: tuple[int, int, int] | None = None,
+) -> tuple[int, int, int]:
+  """Compute power-of-2 (x, y, z) chunk dimensions for a single mip level.
 
-        current_res = base_resolution.copy()
+  If `prev_chunk` is provided, Z chunk size is capped at `prev_chunk[2]`
+  so Z never grows larger than the previous mip level (preventing shard
+  AlignmentError during downsampling).
+  """
+  max_r = max(res_nm)
+  weights = [max_r / r for r in res_nm]
+  target_voxels = max(1, target_chunk_bytes // dtype_bytes)
+  base = (target_voxels / math.prod(weights)) ** (1 / 3)
 
-        for mip in range(1, num_mips):
-            # --- Continuous anisotropy correction ---
-            # Normalize by smallest voxel dimension
-            if np.max(current_res) > max_voxel_size:
-                break            
-            min_res = np.min(current_res)
-            ratios = current_res / min_res
+  ideal = [base * w for w in weights]
+  chunks: list[int] = []
 
-            # Smooth scaling: more aggressive for finer axes
-            # Use inverse ratio to bias scaling
-            inv_ratios = 1.0 / ratios
+  for i, (dim, v) in enumerate(zip(ideal, vol_size)):
+    # Prevent top-mip chunks from exceeding the volume's remaining extent
+    vol_cap = 2 ** math.ceil(math.log2(max(min_chunk, v)))
+    upper = min(max_chunk, vol_cap)
 
-            # Normalize to [1, 2] range
-            factor = 1.0 + inv_ratios
-            factor = np.clip(factor, 1.0, 2.0)
+    # Never allow Z chunk size (axis 2) to exceed the previous mip's Z chunk size
+    if i == 2 and prev_chunk is not None:
+      upper = min(upper, prev_chunk[2])
 
-            # Round to nearest integer (Neuroglancer prefers ints)
-            factor = np.round(factor).astype(int)
+    clamped = max(min(min_chunk, upper), min(upper, dim))
+    chunks.append(int(2 ** round(math.log2(clamped))))
 
-            # Ensure at least 1x scaling
-            factor = np.maximum(factor, 1)
+  # Keep total chunk size within 1.5x of target_chunk_bytes after power-of-2 rounding
+  while math.prod(chunks) * dtype_bytes > target_chunk_bytes * 1.5:
+    best_axis = max(
+        range(3),
+        key=lambda i: (round(chunks[i] / ideal[i], 6), res_nm[i])
+        if chunks[i] > min_chunk
+        else (-1, -1),
+    )
+    if chunks[best_axis] <= min_chunk:
+      break
+    chunks[best_axis] //= 2
 
-            # --- Apply scaling ---
-            new_res = current_res * factor
-
-            # --- Stop if exceeding max voxel size ---
-            if np.any(new_res > max_voxel_size):
-                print(f"Stopping at mip {mip}: exceeded max voxel size")
-                break
-
-            # --- Compute chunk size (world-space balanced) ---
-            # Keep chunk size ~constant in microns
-            # world_chunk = np.array(base_chunk_size) * base_resolution
-            # chunk = np.round(world_chunk / new_res).astype(int)
-            # Clamp chunk sizes to reasonable bounds
-            # chunk = np.clip(chunk, 16, 256)
-            chunks.append(base_chunk_size)
-
-            # Store results
-            factors.append(factor)
-            current_res = new_res
-        factors = [tuple(int(x) for x in s) for s in factors]
-        resolutions = []
-        x,y,z = base_resolution
-        for mip, factor in enumerate(zip(factors)):
-            if mip == 0:
-                x = x * factors[mip][0]
-                y = y * factors[mip][1]
-                z = z * factors[mip][2]
-                resolution = [x, y, z]
-            else:
-                x = resolutions[mip-1][0] * factors[mip][0]
-                y = resolutions[mip-1][1] * factors[mip][1]
-                z = resolutions[mip-1][2] * factors[mip][2]
-
-            resolution = [float(x), float(y), float(z)]
-            resolutions.append(resolution)
-
-        return factors, resolutions, chunks
+  return tuple(chunks)
+    
