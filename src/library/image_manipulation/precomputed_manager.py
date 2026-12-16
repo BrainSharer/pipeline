@@ -141,7 +141,10 @@ class NgPrecomputedMaker:
         print('Finished transfer task')
 
         for mip in range(0, mips):
-            cv = CloudVolume(outpath, mip)            
+            try:
+                cv = CloudVolume(outpath, mip)
+            except IndexError as ie:
+                continue
             print(f'Creating downsample task at mip={mip}')
             task = tc.create_downsampling_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, compress=True, chunk_size=chunks)
             
