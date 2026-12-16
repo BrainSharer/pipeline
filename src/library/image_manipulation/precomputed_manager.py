@@ -139,11 +139,9 @@ class NgPrecomputedMaker:
 
 
     def create_downsamples(self):
-        """Downsamples the neuroglancer cloudvolume this step is needed to make the files viewable in neuroglancer
-        """
+        """This function creates all the downsamples of the precomputed neuroglancer data"""
 
         image_manager = ImageManager(self.input)
-
         factors, resolutions, chunks  = self.compute_mipmaps(self.get_scales(), image_manager.volume_size)
         base_resolution = resolutions[0]
         print(f'len factors={len(factors)} len resolutions={len(resolutions)} len chunks={len(chunks)}')
