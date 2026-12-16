@@ -23,9 +23,6 @@ def print_pyramid(factors, resolutions, chunks):
 ############################3
 
 
-import math
-
-
 def _clean_num(val: float) -> int | float:
   rounded = round(float(val), 6)
   return int(rounded) if rounded.is_integer() else rounded
@@ -195,7 +192,6 @@ if __name__ == "__main__":
         print(
             f"Mip {mip}: res={res} nm | chunk={chk} ({kib} KiB) | next_factor={fac}"
         )
-    exit(1)
 
 
 
@@ -221,9 +217,9 @@ if __name__ == "__main__":
         print(f"Mip {mip}: res={res} nm | chunk={chk} ({kib} KiB) | next_factor={fac}")
 
 
-    print('\n####################################################\n')
-    
-    resolutions, scales, chunks = NgPrecomputedMaker.compute_mipmaps(res_um=(x, y, z), size_xyz=(nx, ny, z_dim))
+    print('\n##################### Using compute mipmaps ###############################\n')
+    volume_size_xyz = (nx, ny, z_dim)
+    resolutions, scales, chunks = NgPrecomputedMaker.compute_mipmaps(resolution, volume_size_xyz )
     print_pyramid(resolutions, scales, chunks)
 
 
