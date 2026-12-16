@@ -87,7 +87,7 @@ class Pipeline(
         arg_uuid: str = None,
         state_id: int = 0,
         layer_name: str = None,
-        shard: bool = False,
+        shard: bool = True,
         thresholds: dict = None,
         debug: bool = False,
         use_mask: bool = False,
