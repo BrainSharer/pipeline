@@ -29,6 +29,8 @@ import sys
 from pathlib import Path
 from timeit import default_timer as timer
 from tqdm import tqdm
+import SimpleITK as sitk
+import numpy as np
 
 
 PIPELINE_ROOT = Path('./src').absolute()
@@ -42,10 +44,11 @@ from library.utilities.utilities_process import SCALING_FACTOR
 
 class AtlasManager():
 
-    def __init__(self, animal, task, um=10, affine=False, scaling_factor=SCALING_FACTOR, debug=False):
+    def __init__(self, animal, annotation_id, task, um=10, affine=False, scaling_factor=SCALING_FACTOR, debug=False):
 
         self.animal = animal
         self.brainManager = BrainStructureManager(animal, um, affine, scaling_factor, debug)
+        self.brainManager.annotation_id = annotation_id
         self.atlasMerger = BrainMerger(animal)
         self.task = task
         self.debug = debug
@@ -91,6 +94,44 @@ class AtlasManager():
         total_elapsed_time = round((end_time - start_time), 2)
         print(f"{self.task} took {total_elapsed_time} seconds")
 
+    def create_other_brain_volumes_and_origins(self):
+
+        if self.animal is None or self.brainManager.annotation_id == 0:
+            print('You must provide an animal and an annotation ID for this task')
+            sys.exit()
+
+        annotation_session = self.brainManager.sqlController.get_annotation_by_id(self.brainManager.annotation_id)
+        structure = annotation_session.labels[0].label
+        print(f'Creating volumes and origins for {self.animal} {structure=} annotation ID={self.brainManager.annotation_id}')
+        transform = load_transformation(self.animal, self.um, self.um)
+        if transform is None:
+            print(f'No transformation found for {self.animal} at {self.um}um')
+            return
+        #transform4x4 = self.brainManager.create_affine_transformation()
+        #transform = self.brainManager.convert_transformation(transform4x4)
+        polygons = self.brainManager.sqlController.get_annotation_volume(annotation_session.id, self.um)
+        if len(polygons) == 0:
+            print(f'Found data for {animal} {structure}, but the data is empty')
+            return
+        print(f'Processing annotation session ID={annotation_session.id} for {animal} {structure} with {len(polygons)} polygons')
+        origin, volume = self.brainManager.create_volume_for_one_structure_from_polygons(polygons)
+        x0 = float(origin[0])
+        y0 = float(origin[1])
+        z0 = float(origin[2])
+        mask = sitk.GetImageFromArray(volume.astype(np.uint8))
+        mask.SetDirection((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+        mask.SetSpacing((self.um, self.um, self.um))
+        # downsampled
+        xd = x0 * self.um
+        yd = y0 * self.um
+        zd = z0 * self.um
+        mask.SetOrigin((xd, yd, zd))
+        del volume
+
+        self.brainManager.create_registered_structure(structure, mask, transform)
+        print(f'Created registered volume for {self.animal} {structure}')
+
+
 
     def merge_all(self):
         """
@@ -112,7 +153,6 @@ class AtlasManager():
             self.brainManager.polygon_annotator_id = polygon_annotator_id
             self.brainManager.collect_foundation_brains_origin_volume(self.atlasMerger, animal)
         
-        # Note, for DK78, The C1 source is C1.v1        
         """
         brains = []
         for animal in brains:
@@ -125,13 +165,6 @@ class AtlasManager():
                 print(f'Processing {animal} {structure}')
                 self.brainManager.create_brains_origin_volume_from_polygons(self.atlasMerger, animal, structure, transform, self.debug)
 
-        other_brains = []
-        other_structures = ['TG_L', 'TG_R']
-
-        for animal in other_brains:
-            transform = load_transformation(animal, self.um, self.um)
-            for structure in other_structures:
-                self.brainManager.create_brains_origin_volume_from_polygons(self.atlasMerger, animal, structure, transform, self.debug)
 
         """
         for structure in tqdm(self.atlasMerger.volumes_to_merge, desc='Merging atlas origins/volumes', disable=self.debug):
@@ -173,11 +206,15 @@ class AtlasManager():
 
 
 
+
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Work on Atlas')
 
 
     parser.add_argument('--animal', required=False, default='AtlasV8', type=str)
+    parser.add_argument('--annotation_id', required=False, default=0, type=int)
     parser.add_argument('--debug', required=False, default='false', type=str)
     parser.add_argument('--affine', required=False, default='false', type=str)
     parser.add_argument('--um', required=False, default=10.0, type=float)
@@ -188,6 +225,7 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
     animal = str(args.animal).strip()
+    annotation_id = args.annotation_id
     task = str(args.task).strip().lower()
     debug = bool({'true': True, 'false': False}[args.debug.lower()])    
     affine = bool({'true': True, 'false': False}[args.affine.lower()])
@@ -199,7 +237,7 @@ if __name__ == '__main__':
         sys.exit()
 
         
-    pipeline = AtlasManager(animal, task, um, affine, scaling_factor, debug)
+    pipeline = AtlasManager(animal, annotation_id, task, um, affine, scaling_factor, debug)
 
     function_mapping = {'json': pipeline.create_brain_json,
                         'draw': pipeline.test_brain_volumes_and_origins,
@@ -215,8 +253,11 @@ if __name__ == '__main__':
                         'status': pipeline.brainManager.report_status,
                         'update_volumes': pipeline.brainManager.fetch_create_volumes,
                         'precomputed': pipeline.create_precomputed,
-                        'atlas2allen': pipeline.brainManager.transform_origins_volumes_to_allen,
+                        'atlas2allen': pipeline.brainManager.atlas2allen,
                         'update_allen': pipeline.brainManager.update_allen,
+                        'average_foundation': pipeline.brainManager.create_average_foundation_brain,
+                        'other': pipeline.create_other_brain_volumes_and_origins,
+                        'extract_sagittal': pipeline.create_sagittal_slices
     }
 
     if task in function_mapping:

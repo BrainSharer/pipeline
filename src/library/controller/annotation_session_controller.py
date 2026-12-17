@@ -34,10 +34,12 @@ class AnnotationSessionController:
 
         except Exception as e:
             print(f"No merge for  {e}")
+            print(update_dict)
             self.session.rollback()
     
 
-    def get_labels(self, labels):
+    def get_labels(self, labels: list):
+        
         annotation_labels = (
             self.session.query(AnnotationLabel)
             .filter(AnnotationLabel.label.in_(labels))
@@ -49,6 +51,8 @@ class AnnotationSessionController:
     def get_annotation_session(self, prep_id: str, label_ids: list, annotator_id: int, debug: bool = False) -> AnnotationSession:
         if isinstance(label_ids, int):
             label_ids = [label_ids]
+        if isinstance(label_ids, AnnotationLabel):
+            label_ids = [label_ids.id]
             
         query = (
             self.session.query(AnnotationSession)
@@ -101,7 +105,7 @@ class AnnotationSessionController:
             active=True,
         )
         
-        # Check if books exist, create them if they don't
+        # Check if annotation exists, create them if they don't
         for label in labels:
             annotation_label = self.session.query(AnnotationLabel).filter_by(label=label).first()
             if not annotation_label:
@@ -136,6 +140,8 @@ class AnnotationSessionController:
         if not annotation_session:
             print("No annotation session for this animal was found.")
             return fiducials
+        else:
+            print(f'Using annotations with ID={annotation_session.id}')
 
         xy_resolution = self.scan_run.resolution
         z_resolution = self.scan_run.zresolution
@@ -258,28 +264,23 @@ class AnnotationSessionController:
             print(f'No data for {annotation_session.FK_prep_id} was found. {ke}')
             return polygons
         
-        animal = annotation_session.FK_prep_id
-
         if scaling_factor is None:
-            change_xy = 1
-            change_z = 1
+            um = 1
 
         if isinstance(scaling_factor, (list, np.ndarray)):
-            change_xy = scaling_factor[0]
-            change_z = scaling_factor[2]
+            um = scaling_factor[0]
 
         if scaling_factor is not None and isinstance(scaling_factor, (int, float)):
-            change_xy = scaling_factor
-            change_z = scaling_factor
+            um = scaling_factor
 
         for row in data:
             if 'childJsons' not in row:
                 return polygons
             for child in row['childJsons']:
                 x,y,z = child['pointA']
-                x = x * M_UM_SCALE / change_xy
-                y = y * M_UM_SCALE / change_xy
-                z = z * M_UM_SCALE / change_z
+                x = x * M_UM_SCALE / um
+                y = y * M_UM_SCALE / um
+                z = z * M_UM_SCALE / um
                 if transform is not None:
                     x, y, z = transform.TransformPoint((x, y, z))
                 section = int(np.round(z))
@@ -376,3 +377,37 @@ class AnnotationSessionController:
         else:
             print("No data for this animal was found.")
             return None
+
+    
+    def get_volume(self,prep_id, annotator_id, structure_id):
+        """Returns the points in a brain region volume
+
+        Args:
+            prep_id (str): Animal ID
+            annotator_id (int): Annotator ID
+            structure_id (int): Structure ID
+
+        Returns:
+            dictionary: points in a volume grouped by polygon.
+        """        
+        #Polygons must be ordered by section(z), then point ordering
+        annotation_session = self.session.query(AnnotationSession)\
+            .filter(AnnotationSession.FK_prep_id==prep_id)\
+            .filter(AnnotationSession.FK_user_id==annotator_id)\
+            .filter(AnnotationSession.FK_brain_region_id==structure_id)\
+            .filter(AnnotationSession.active==1).first()
+        if annotation_session is None:
+            df = pd.DataFrame()
+            return df
+        
+        volume_points = self.session.query(AnnotationSession)\
+            .filter(AnnotationSession.FK_session_id==annotation_session.id)\
+                .order_by(AnnotationSession.z)\
+                .order_by(AnnotationSession.point_order)\
+                    .all()
+        volume = {}
+        volume['coordinate']=[[i.x,i.y,i.z] for i in volume_points]
+        volume['point_ordering']=[i.point_order for i in volume_points]
+        volume['polygon_ordering']=[i.polygon_index for i in volume_points]
+        volume = pd.DataFrame(volume)
+        return volume

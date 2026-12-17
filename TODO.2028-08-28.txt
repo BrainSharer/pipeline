@@ -1,0 +1,30 @@
+Get a shell of a brain, and place structures within
+that. 5N, 6N, LC, a couple others within DK55, section shots with
+different angles.
+5N=V=621
+6N=VI=653 final
+7N=VII=661
+7n=VIIn=798
+LC=LC=147
+RtTg=PRNr=146
+AP=AP=207
+DC=DCO=96
+
+
+
+Take that shell, and structures and show different views of that.
+
+Compare to allen same structures.
+Use multiple shots from both DK55 and Allen
+
+Get an alignment of DK55 to Allen
+
+
+Only sagittal sections from the views
+
+
+Maybe Yuncong/Luauren/Harvey data as a 3rd option.
+
+
+use URL id=1184, section 12,14, get region area and data 
+split region into 2,3,4,5 subregions and get histograms from that

@@ -2,17 +2,16 @@ from collections import defaultdict
 import os
 import shutil
 import sys
-import ants
-#from anyio import value
 import numpy as np
 from skimage import io
 import dask.array as da
 from dask import delayed
 from dask.diagnostics import ProgressBar
 from skimage.transform import resize
-from scipy.ndimage import zoom
 from skimage.filters import gaussian        
 #from allensdk.core.mouse_connectivity_cache import MouseConnectivityCache
+import sqlalchemy
+from tifffile import tifffile
 from tqdm import tqdm
 import SimpleITK as sitk
 import itk
@@ -20,17 +19,18 @@ from taskqueue import LocalTaskQueue
 import igneous.task_creation as tc
 import pandas as pd
 import cv2
-import json
 import zarr
 from shapely.geometry import Point, Polygon
+import math
 
-from library.atlas.atlas_utilities import affine_transform_point, fetch_coms, list_coms, register_volume, resample_image
+from library.atlas.atlas_utilities import affine_transform_point, fetch_coms, list_coms, load_transformation, register_volume, resample_image
 from library.controller.sql_controller import SqlController
 from library.controller.annotation_session_controller import AnnotationSessionController
+from library.database_model.annotation_points import AnnotationSession
 from library.image_manipulation.neuroglancer_manager import NumpyToNeuroglancer
 from library.image_manipulation.filelocation_manager import FileLocationManager
-from library.utilities.utilities_mask import normalize16, rescaler
-from library.utilities.utilities_process import SCALING_FACTOR, get_scratch_dir, read_image, write_image
+from library.utilities.utilities_mask import rescaler
+from library.utilities.utilities_process import SCALING_FACTOR, get_scratch_dir, random_string, read_image, write_image
 from library.atlas.brain_structure_manager import BrainStructureManager
 from library.atlas.brain_merger import BrainMerger
 from library.image_manipulation.image_manager import ImageManager
@@ -43,7 +43,7 @@ M_UM_SCALE = 1000000
 
 class VolumeRegistration:
 
-    def __init__(self, moving, channel=1, xy_um=16, z_um=16,  scaling_factor=SCALING_FACTOR, fixed='Allen', orientation='sagittal', bspline=False, debug=False):
+    def __init__(self, moving, channel=1, annotation_id=0, xy_um=16, z_um=16,  scaling_factor=SCALING_FACTOR, fixed='Allen', orientation='sagittal', bspline=False, debug=False):
         self.registration_path = '/net/birdstore/Active_Atlas_Data/data_root/brains_info/registration'
         self.moving_path = os.path.join(self.registration_path, moving)
         os.makedirs(self.moving_path, exist_ok=True)
@@ -58,15 +58,18 @@ class VolumeRegistration:
         self.z_um = z_um
         self.mask_color = 254
         self.channel = f'C{channel}'
+        self.annotation_id = annotation_id
         self.orientation = orientation
         self.bspline = bspline
         self.output_dir = f'{moving}_{fixed}_{z_um}x{xy_um}x{xy_um}um_{orientation}'
-        self.scaling_factor = scaling_factor # This is the downsampling factor used to create the aligned volume at 10um
+        self.scaling_factor = scaling_factor # This is the downsampling factor used to create the aligned volume
         self.fileLocationManager = FileLocationManager(self.moving)
         self.sqlController = SqlController(self.animal)
         self.thumbnail_aligned = os.path.join(self.fileLocationManager.prep, self.channel, 'thumbnail_aligned')
         self.moving_volume_path = os.path.join(self.moving_path, f'{self.moving}_{z_um}x{xy_um}x{xy_um}um_{orientation}.tif' )
-        self.registered_volume = os.path.join(self.moving_path, f'{self.moving}_{self.fixed}_{z_um}x{xy_um}x{xy_um}um_{orientation}.tif' )
+        self.moving_nii_path = os.path.join(self.moving_path, f'{self.moving}_{self.z_um}x{self.xy_um}x{self.xy_um}um_{self.orientation}.nii' )
+
+        self.registered_volume = os.path.join(self.moving_path, f'{self.moving}_{self.fixed}_{z_um}x{xy_um}x{xy_um}um_{orientation}.nii' )
         self.changes_path = os.path.join(self.moving_path, f'{self.moving}_{z_um}x{xy_um}x{xy_um}um_{orientation}_changes.json' )
         
         self.registration_output = os.path.join(self.moving_path, self.output_dir)
@@ -90,18 +93,20 @@ class VolumeRegistration:
             self.iterations = "100"
             self.number_of_resolutions = "4"
         else:
-            self.iterations = "2500"
+            self.iterations = "500"
             self.number_of_resolutions = "8"
 
 
         if fixed is not None:
+            # Fixed is Allen @10um
             self.fixed = fixed
             self.fixed_path = os.path.join(self.registration_path, fixed)
             self.fixed_volume_path = os.path.join(self.fixed_path, f'{self.fixed}_{z_um}x{xy_um}x{xy_um}um_{orientation}.tif' )
-            self.neuroglancer_data_path = os.path.join(self.fileLocationManager.neuroglancer_data, f'{self.channel}_{self.fixed}_{z_um}x{xy_um}x{xy_um}um')
+            self.fixed_nii_path = os.path.join(self.fixed_path, f'{self.fixed}_{z_um}x{xy_um}x{xy_um}um_{orientation}.nii' )
+            self.neuroglancer_data_path = os.path.join(self.fileLocationManager.neuroglancer_data, f'{self.channel}_{self.fixed}_{z_um}x{xy_um}x{xy_um}um_{orientation}')
             os.makedirs(self.fixed_path, exist_ok=True)
         else:
-            self.neuroglancer_data_path = os.path.join(self.fileLocationManager.neuroglancer_data, f'{self.channel}_{z_um}x{xy_um}x{xy_um}um')
+            self.neuroglancer_data_path = os.path.join(self.fileLocationManager.neuroglancer_data, f'{self.channel}_{z_um}x{xy_um}x{xy_um}um_{orientation}')
 
         self.report_status()
 
@@ -118,7 +123,6 @@ class VolumeRegistration:
             um (float): The unit of measurement used in the registration process.
             orientation (str): The orientation setting for the volume registration.
             debug (bool): Indicates whether debug mode is enabled.
-            number_of_resolutions (int): The number of resolutions used in the registration.
             affineIterations (int): The number of iterations for rigid affine transformations.
         """
         print("Running volume registration with the following settings:")
@@ -127,8 +131,7 @@ class VolumeRegistration:
         print("\tXY um:".ljust(20), f"{str(self.xy_um)}".ljust(20))
         print("\torientation:".ljust(20), f"{str(self.orientation)}".ljust(20))
         print("\tdebug:".ljust(20), f"{str(self.debug)}".ljust(20))
-        print("\tresolutions:".ljust(20), f"{str(self.number_of_resolutions)}".ljust(20))
-        print("\trigid iterations:".ljust(20), f"{str(self.iterations)}".ljust(20))
+        print("\titerations:".ljust(20), f"{str(self.iterations)}".ljust(20))
         print()
 
 
@@ -562,58 +565,168 @@ class VolumeRegistration:
 
 
     def create_volume(self):
+        xy_resolution = self.sqlController.scan_run.resolution
+        z_resolution = self.sqlController.scan_run.zresolution
+        INPUT_DIR = self.fileLocationManager.get_thumbnail_aligned()
+        image_manager = ImageManager(INPUT_DIR)
+        print(f'Using images from {INPUT_DIR} to create volume')
+        files = image_manager.files
+
+        if len(files) == 0:
+            print(f"No TIF files found in: {INPUT_DIR}")
+            exit(0)
+
+        print(f"Reading {len(files)} sections...")
+
+        slices = []
+
+        for ffile in tqdm(files, desc='Creating volume'):
+            fpath = os.path.join(INPUT_DIR, ffile)
+            ds = read_image(fpath)
+            slices.append(ds.astype(np.float32))
+
+        volume = np.stack(slices, axis=0)
+        img3d = sitk.GetImageFromArray(volume)
+        img3d.SetSpacing(
+            (
+                self.xy_um,
+                self.xy_um,
+                z_resolution,
+            )
+        )
+
+        if os.path.exists(self.moving_nii_path):
+            print(f'{self.moving_nii_path} exists, removing')
+            os.remove(self.moving_nii_path)
+        print(f'Creating volume at {self.moving_nii_path}')
+        sitk.WriteImage(img3d, self.moving_nii_path)
+        print(f'Saved a 3D volume {self.moving_nii_path} with shape={img3d.GetSize()} and spacing={img3d.GetSpacing()}')
+
+        print("Finished.")
+
+
+
+    @staticmethod
+    def build_downsampled_volume(animal, debug=False, scaling_factor=SCALING_FACTOR):
         """
-        Create a 3D volume
-        e.g., to get to 10um isotropic with a 0.325x0.325x20 typical brain whose images (thumbnail_aligned)
-        are downsampled by 1/32 do:
-        xy change = 0.325 * 32 / 10um
-        z change = 20 * 32 / 10um
-
+        Using sitk so the SetSpacing is very important!
         """
-        image_manager = ImageManager(self.thumbnail_aligned)
-        xy_resolution = self.sqlController.scan_run.resolution * self.scaling_factor /  self.xy_um
-        z_resolution = self.sqlController.scan_run.zresolution / self.z_um
-        print(f'Using images from {self.thumbnail_aligned} to create volume')
-        print(f'xy_resolution={xy_resolution} z_resolution={z_resolution} scaling_factor={self.scaling_factor} scan run resolution={self.sqlController.scan_run.resolution} um={self.xy_um}')
+        sqlController = SqlController(animal)
+        fileLocationManager = FileLocationManager(animal)
+        input_path = os.path.join(fileLocationManager.prep, 'C1', 'thumbnail_aligned')
+        files = sorted(os.listdir(input_path))
 
-        change_z = z_resolution
-        change_y = xy_resolution
-        change_x = xy_resolution
-        change = (change_z, change_y, change_x) 
-        changes = {'change_z': change_z, 'change_y': change_y, 'change_x': change_x}
-        print(f'change_z={change_z} change_y={change_y} change_x={change_x}')
 
-        if self.debug:
+        xy_resolution = sqlController.scan_run.resolution
+        z_resolution = sqlController.scan_run.zresolution
+        print(f'Using images from {input_path} to create volume')
+        print(f'XY resolution: {xy_resolution} um/pixel')
+        print(f'z resolution: {z_resolution} um/pixel')
+
+        if debug:
             return
-        with open(self.changes_path, 'w') as f:
-            json.dump(changes, f)            
         
-        if os.path.exists(self.moving_volume_path):
-            print(f'{self.moving_volume_path} exists, exiting')
-            return
+        slices = []
+        for ffile in tqdm(files, desc='Creating volume'):
+            fpath = os.path.join(input_path, ffile)
+            img = tifffile.imread(fpath)
+            slices.append(img.astype(np.float32))
 
-        image_stack = np.zeros(image_manager.volume_size)
-        file_list = []
-        for ffile in tqdm(image_manager.files, desc='Creating volume'):
-            fpath = os.path.join(self.thumbnail_aligned, ffile)
-            farr = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
-            file_list.append(farr)
+        volume = np.stack(slices, axis=0)
+        image = sitk.GetImageFromArray(volume)
 
-        if self.animal == 'DK73':
-            for ffile in tqdm(sorted(image_manager.files, reverse=True), desc='Creating volume'):
-                fpath = os.path.join(self.thumbnail_aligned, ffile)
-                farr = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
-                file_list.append(farr)
-            
-        image_stack = np.stack(file_list, axis = 0)    
-            
-        zoomed = zoom(image_stack, change)
-        write_image(self.moving_volume_path, zoomed.astype(image_manager.dtype))
-        print(f'Saved a 3D volume {self.moving_volume_path} with shape={image_stack.shape} and dtype={image_stack.dtype}')
+        image.SetSpacing((
+            xy_resolution * scaling_factor,
+            xy_resolution * scaling_factor,
+            z_resolution,
+        ))            
 
-    def downsample_stack(self):
-        image_manager = ImageManager(self.full_aligned)
+        print(f'Created a 3D volume with shape={image.GetSize()} and spacing={image.GetSpacing()}')
+        return image
 
+    def build_moving_fixed_volumes(self):
+        if self.moving is None or self.fixed is None:
+            print("Error: Moving or fixed volume is None. Exiting.")
+            sys.exit()
+        moving = self.build_downsampled_volume(animal=self.moving, debug=self.debug, scaling_factor=self.scaling_factor)
+        fixed = self.build_downsampled_volume(animal=self.fixed, debug=self.debug, scaling_factor=self.scaling_factor)
+        if moving is None or fixed is None:
+            print("Error: One of the volumes is None. Exiting.")
+            sys.exit()
+        print(f"Moving volume shape: {moving.GetSize()}, spacing: {moving.GetSpacing()}")
+        xy_um = round(moving.GetSpacing()[0], 1)
+        z_um = round(moving.GetSpacing()[2], 0)
+        self.moving_nii_path = os.path.join(self.moving_path, f'{self.moving}_{z_um}x{xy_um}x{xy_um}um_{self.orientation}.nii' )
+        if os.path.exists(self.moving_nii_path):
+            print(f'{self.moving_nii_path} exists, removing')
+            os.remove(self.moving_nii_path)
+        print(f'Creating volume at {self.moving_nii_path}')
+        sitk.WriteImage(moving, self.moving_nii_path)
+        print(f'Saved a 3D volume {self.moving_nii_path} with shape={moving.GetSize()} and spacing={moving.GetSpacing()}')
+
+        print(f"Fixed volume shape: {fixed.GetSize()}, spacing: {fixed.GetSpacing()}")
+        self.fixed_nii_path = os.path.join(self.fixed_path, f'{self.fixed}_{z_um}x{xy_um}x{xy_um}um_{self.orientation}.nii' )
+
+        if os.path.exists(self.fixed_nii_path):
+            print(f'{self.fixed_nii_path} exists, removing')
+            os.remove(self.fixed_nii_path)
+        print(f'Creating volume at {self.fixed_nii_path}')
+        sitk.WriteImage(fixed, self.fixed_nii_path)
+        print(f'Saved a 3D volume {self.fixed_nii_path} with shape={fixed.GetSize()} and spacing={fixed.GetSpacing()}')
+
+
+    def register_stack(self):
+        if self.fixed is None:
+            print("Error: Fixed volume is None. Exiting.")
+            sys.exit()
+        if self.moving is None:
+            print("Error: Moving volume is None. Exiting.")
+            sys.exit()
+
+        input_path = os.path.join(self.fileLocationManager.prep, 'C1', 'full_aligned')
+        if not os.path.exists(input_path):
+            print(f'Input path {input_path} does not exist, exiting.')
+            sys.exit()
+        moving_files = sorted(os.listdir(input_path))
+        if len(moving_files) == 0:
+            print(f'No files found in {input_path}, exiting.')
+            sys.exit()
+
+        if os.path.exists(self.transform_filepath):
+            print(f'Using transform: {self.transform_filepath}')
+        else:
+            print(f'Transform file {self.transform_filepath} does not exist, exiting.')
+            sys.exit()
+
+        xy_um = self.sqlController.scan_run.resolution
+
+
+        transform = sitk.ReadTransform(self.transform_filepath)
+        full_registered = os.path.join(self.fileLocationManager.prep, 'C1', 'full_registered')
+        os.makedirs(full_registered, exist_ok=True)
+
+        for infile in tqdm(moving_files, desc='Resampling moving images'):
+            fpath = os.path.join(input_path, infile)
+            if not fpath.endswith('.tif'):
+                print(f'Skipping non-TIF file: {fpath}')
+                continue
+            img = sitk.ReadImage(fpath, sitk.sitkFloat32)
+            img.SetSpacing((xy_um, xy_um))
+            print(f"Resampling {fpath} with spacing: {img.GetSpacing()} and size: {img.GetSize()}")
+
+            resampled = sitk.Resample(
+                img,
+                img,
+                transform,
+                sitk.sitkLinear,
+                0.0,
+            )
+
+            output_path = os.path.join(full_registered, infile)
+            resampled = sitk.Cast(sitk.RescaleIntensity(resampled), sitk.sitkUInt16)
+            sitk.WriteImage(resampled, output_path)
+            sitk.WriteImage(resampled, output_path)            
+            print(f"Resampled moving image written to {output_path}")
 
 
     def pad_volume(self):
@@ -628,35 +741,40 @@ class VolumeRegistration:
         outpath = os.path.join(self.registration_path, f'{self.fixed}_{self.z_um}x{self.xy_um}x{self.xy_um}_{self.orientation}_padded.tif')
         write_image(outpath, volume.astype(dtype))
 
-    def create_precomputed(self):
+    def volume2precomputed(self):
         chunk = 64
         chunks = (chunk, chunk, chunk)
-        if self.fixed is None:
-            volumepath = os.path.join(self.registration_output, self.moving_volume_path)
+        if self.fixed is not None:
+            volume_path = self.register_volume
         else:
-            volumepath = self.registration_output + '.tif'
-        if not os.path.exists(volumepath):
-            print(f'{volumepath} does not exist, exiting.')
-            sys.exit()
+            volume_path = self.moving_volume_path
+
+        if os.path.exists(volume_path):
+            print(f'Loading volume from {volume_path}')
+            volume = read_image(volume_path)
         else:
-            print(f'Creating precomputed from {volumepath}')
+            print(f"{volume_path} not found, exiting.")
+            return
 
-        PRECOMPUTED = self.neuroglancer_data_path
-        if os.path.exists(PRECOMPUTED):
-            print(f'{PRECOMPUTED} exists, removing')
-            shutil.rmtree(PRECOMPUTED)
+        print(f'Loading volume with shape: {volume.shape}, dtype: {volume.dtype}')
 
-        scale_xy = self.xy_um * 1000
-        scale_z = self.z_um * 1000
+
+        print(f'Precomputed path {self.neuroglancer_data_path}')
+        if os.path.exists(self.neuroglancer_data_path):
+            print(f'{self.neuroglancer_data_path} exists, removing')
+            shutil.rmtree(self.neuroglancer_data_path)
+
+        scale_xy = int(self.xy_um * 1000)
+        scale_z = int(self.z_um * 1000)
         scales = (scale_xy, scale_xy, scale_z)
-        os.makedirs(PRECOMPUTED, exist_ok=True)
-        volume = read_image(volumepath)
+        os.makedirs(self.neuroglancer_data_path, exist_ok=True)
+        volume = read_image(volume_path)
         volume = np.swapaxes(volume, 0, 2)
         num_channels = 1
         volume_size = volume.shape
         
-        print(f'volume shape={volume.shape} dtype={volume.dtype} creating at {PRECOMPUTED}')
-        volume = normalize16(volume)
+        print(f'volume shape={volume.shape} dtype={volume.dtype} creating at {self.neuroglancer_data_path}')
+        #volume = normalize16(volume)
 
         ng = NumpyToNeuroglancer(
             self.moving,
@@ -668,61 +786,152 @@ class VolumeRegistration:
             chunk_size=chunks,
         )
 
-        ng.init_precomputed(PRECOMPUTED, volume_size)
+        ng.init_precomputed(self.neuroglancer_data_path, volume_size)
         ng.precomputed_vol[:, :, :] = volume
         ng.precomputed_vol.cache.flush()
         tq = LocalTaskQueue(parallel=4)
-        cloudpath = f"file://{PRECOMPUTED}"
+        cloudpath = f"file://{self.neuroglancer_data_path}"
         tasks = tc.create_downsampling_tasks(cloudpath, num_mips=2)
         tq.insert(tasks)
         tq.execute()
 
     def register_volume(self):
-        # Load fixed and moving images
-        fixed_image = sitk.ReadImage(self.fixed_volume_path, sitk.sitkFloat32)
-        print(f"Read fixed image: {self.fixed_volume_path}")
-        moving_image = sitk.ReadImage(self.moving_volume_path, sitk.sitkFloat32)
-        print(f"Read moving image: {self.moving_volume_path}")
+        """Register volumes to Allen 10um
+        """
+        # Define callback functions
+        def command_iteration(method):
+            print(f"Iteration: {method.GetOptimizerIteration()} ")
+            print(f"Metric Value: {method.GetMetricValue()}")
+            print("-" * 20)
 
-        # Initial alignment of the centers of the two volumes
-        initial_transform = sitk.CenteredTransformInitializer(
-            fixed_image, 
-            moving_image, 
-            sitk.AffineTransform(3), 
-            sitk.CenteredTransformInitializerFilter.GEOMETRY
+        
+        def resample_to_isotropic(img, iso=10.0):
+            """Resample image to isotropic spacing."""
+            spacing = [iso, iso, iso]
+            original_spacing = img.GetSpacing()
+            original_size = img.GetSize()
+
+            new_size = [
+                int(round(osz * ospc / iso))
+                for osz, ospc in zip(original_size, original_spacing)
+            ]
+
+            print(f"Original size: {original_size}, spacing: {original_spacing}")
+            print(f"New size: {new_size}, spacing: {spacing}")
+
+            return sitk.Resample(
+                img,
+                new_size,
+                sitk.Transform(),
+                sitk.sitkLinear,
+                img.GetOrigin(),
+                spacing,
+                img.GetDirection(),
+                0.0,
+                img.GetPixelID(),
+            )
+
+        if not os.path.exists(self.fixed_nii_path):
+            print(f'Fixed image does not exist: {self.fixed_nii_path}, exiting.')
+            sys.exit()
+        if not os.path.exists(self.moving_nii_path):
+            print(f'Moving image does not exist: {self.moving_nii_path}, exiting.')
+            sys.exit()
+
+
+
+        fixed = sitk.ReadImage(self.fixed_nii_path, sitk.sitkFloat32)
+        print(f"Loaded fixed image: {self.fixed_nii_path}")
+    
+        moving = sitk.ReadImage(self.moving_nii_path, sitk.sitkFloat32)
+        print(f"Loaded moving image: {self.moving_nii_path}")
+
+        fixed_size = fixed.GetSize()
+        moving_size = moving.GetSize()
+        fixed_spacing = fixed.GetSpacing()
+        moving_spacing = moving.GetSpacing()
+        print(f"Fixed image size: {fixed_size}, spacing: {fixed.GetSpacing()}")
+        print(f"Moving image size: {moving_size}, spacing: {moving.GetSpacing()}")
+
+        # check if existing moving image matches fixed image size and spacing
+        if math.isclose(moving_spacing[0], fixed_spacing[0]) and math.isclose(moving_spacing[1], fixed_spacing[1]) \
+        and math.isclose(moving_spacing[2], fixed_spacing[2]):
+            print('spacings are already matched, no resampling needed.')
+        else:
+            print('Resampling moving image to match fixed image size and spacing.')
+            moving = resample_to_isotropic(moving, iso=fixed_spacing[0])
+            
+        print(f"Fixed image size: {fixed_size}, spacing: {fixed.GetSpacing()}")
+        print(f"Moving image size: {moving_size}, spacing: {moving.GetSpacing()}")
+
+        if self.debug:
+            return
+        # ------------------------------------------------------------
+        # 2. Normalize intensities (helpful for microscopy)
+        # ------------------------------------------------------------
+        #fixed  = sitk.Normalize(fixed)
+        #moving = sitk.Normalize(moving)
+        # ------------------------------------------------------------
+        # 3. Initial alignment using center of mass
+        # ------------------------------------------------------------
+        if os.path.exists(self.transform_filepath):
+            affine_transform = sitk.ReadTransform(self.transform_filepath)
+            print(f'Using existing transform from {self.transform_filepath}')        
+        else:
+            print('Creating initial transform using CenteredTransformInitializer')
+            initial_transform = sitk.CenteredTransformInitializer(
+                fixed,
+                moving,
+                sitk.AffineTransform(3), 
+                sitk.CenteredTransformInitializerFilter.GEOMETRY,
+            )
+            # ------------------------------------------------------------
+            # 4. Rigid+Affine registration (MI metric)
+            # ------------------------------------------------------------
+            registration = sitk.ImageRegistrationMethod()
+
+            registration.SetMetricAsMattesMutualInformation(numberOfHistogramBins=100)
+            registration.SetMetricSamplingStrategy(registration.RANDOM)
+            registration.SetMetricSamplingPercentage(0.1)
+            registration.SetInterpolator(sitk.sitkLinear)
+
+            registration.SetOptimizerAsGradientDescent(
+                learningRate=1.0,
+                numberOfIterations=int(self.iterations),
+                convergenceMinimumValue=1e-6,
+                convergenceWindowSize=10,
+            )
+            registration.SetOptimizerScalesFromPhysicalShift()
+            registration.SetShrinkFactorsPerLevel([8, 4, 2, 1])
+            registration.SetSmoothingSigmasPerLevel([3, 2, 1, 0])
+            registration.SetInitialTransform(initial_transform, inPlace=False)
+            registration.SmoothingSigmasAreSpecifiedInPhysicalUnitsOn()
+
+            registration.SetInitialTransform(initial_transform, inPlace=False)
+
+            #registration.AddCommand(sitk.sitkIterationEvent, lambda: command_iteration(registration))
+            affine_transform = registration.Execute(fixed, moving)
+
+            print("Affine done. Final metric:", registration.GetMetricValue())
+            print("Optimizer's stopping condition: ", registration.GetOptimizerStopConditionDescription())
+
+        print('Resampling moving image.')
+        resampled = sitk.Resample(
+            moving,
+            fixed,
+            affine_transform,
+            sitk.sitkLinear,
+            0.0,
+            moving.GetPixelID(),
         )
 
-        # Set up the registration method
-        R = sitk.ImageRegistrationMethod()
-        R.SetMetricAsMattesMutualInformation(numberOfHistogramBins=50)
-        R.SetMetricSamplingStrategy(R.RANDOM)
-        R.SetMetricSamplingPercentage(0.2)
-        R.SetInterpolator(sitk.sitkLinear)
-        R.SetOptimizerAsGradientDescent(
-            learningRate=1.0, 
-            numberOfIterations=300, 
-            convergenceMinimumValue=1e-6, 
-            convergenceWindowSize=10)
-
-        R.SetOptimizerScalesFromPhysicalShift()
-        R.SetShrinkFactorsPerLevel([4, 2, 1])
-        R.SetSmoothingSigmasPerLevel([2, 1, 0])
-        R.SetInitialTransform(initial_transform, inPlace=False)
-        R.SmoothingSigmasAreSpecifiedInPhysicalUnitsOn()
-
-        # Perform registration
-        affine_transform = R.Execute(fixed_image, moving_image)
-        print("Final metric value: ", R.GetMetricValue())
-        print("Optimizer's stopping condition: ", R.GetOptimizerStopConditionDescription())
-        # Resample moving image onto fixed image grid
-        resampled = sitk.Resample(moving_image, fixed_image, affine_transform, sitk.sitkLinear, 0.0, moving_image.GetPixelID())
+        resampled = sitk.Cast(sitk.RescaleIntensity(resampled), sitk.sitkUInt16)
         sitk.WriteImage(resampled, self.registered_volume)
         print(f"Resampled moving image written to {self.registered_volume}")
 
         # Save the transform
         sitk.WriteTransform(affine_transform, self.transform_filepath)
         print(f"Registration written to {self.transform_filepath}")
-        return
     
 
     def register_volume_elastix(self):
@@ -1229,7 +1438,7 @@ class VolumeRegistration:
 
     def volume2tif(self):
         
-        output_dir = os.path.join(self.fileLocationManager.prep, self.channel, f'{self.z_um}x{self.xy_um}x{self.xy_um}um_sagittal')
+        output_dir = os.path.join(self.fileLocationManager.prep, self.channel, f'{self.z_um}x{self.xy_um}x{self.xy_um}um_{self.orientation}')
         if os.path.exists(output_dir):
             print(f"Output directory {output_dir} already exists. Removing.")
             shutil.rmtree(output_dir)
@@ -1256,7 +1465,7 @@ class VolumeRegistration:
             if lids > 75:
                 section = rescaler(section)
             else:
-                section = np.zeros_like(section, dtype=np.uint16)
+                section = np.zeros_like(section, dtype=volume.dtype)
 
             filepath = os.path.join(output_dir, f'{str(i).zfill(4)}.tif')
             write_image(filepath, section)
@@ -1314,7 +1523,7 @@ class VolumeRegistration:
         z_scale = sqlController.scan_run.zresolution
 
 
-        input_dir = os.path.join(self.fileLocationManager.prep, self.channel, 'full_aligned')
+        input_dir = os.path.join(self.fileLocationManager.prep, self.channel, 'downsampled_32')
         output_zarr = os.path.join(self.fileLocationManager.prep, self.channel, f'{self.z_um}x{self.xy_um}x{self.xy_um}um_sagittal.zarr')
         if not os.path.isdir(input_dir):
             print(f"Input directory not found at {input_dir}")
@@ -1338,8 +1547,11 @@ class VolumeRegistration:
         sample_path = os.path.join(input_dir, files[0])
         sample = read_image(sample_path)
         is_rgb = sample.ndim == 3
-        original_shape = sample.shape
         chunk_size = (1, 256, 256)
+        if sample.dtype == 'bool':
+            anti_aliasing = False
+        else:
+            anti_aliasing = True
 
         def load_and_resize(path):
             filepath = os.path.join(input_dir, path)
@@ -1355,7 +1567,10 @@ class VolumeRegistration:
                     int(img.shape[0] * scale_y),
                     int(img.shape[1] * scale_x),
                 )
-            return resize(img, new_shape, anti_aliasing=True, preserve_range=True).astype(img.dtype)
+            if img.shape == new_shape:
+                return img
+            else:
+                return resize(img, new_shape, anti_aliasing=anti_aliasing, preserve_range=True).astype(img.dtype)
 
         # Create delayed images
         lazy_imgs = [delayed(load_and_resize)(f) for f in files]
@@ -1380,6 +1595,12 @@ class VolumeRegistration:
             print(f"Zarr directory {output_zarr} already exists. Removing.")
             shutil.rmtree(output_zarr)
 
+        if self.debug:
+            print(f"Debug mode: not actually saving to Zarr, just computing the downsampled array shape.")
+            print(f"Downsampled array shape would be: {dask_imgs.shape}")
+            print(f"Saving to output at {output_zarr} skipped in debug mode.")
+            return
+
         with ProgressBar():
             dask_imgs.to_zarr(output_zarr, overwrite=True)
 
@@ -1391,67 +1612,140 @@ class VolumeRegistration:
 
 
     def points_within_polygons(self):
+        """
+        Get data from DB which is in meters and convert to micros
+        We know the fixed Allen space is at 10um
+        Apply the inverse transform to get points in fixed space
+        convert back to meters
+        Save back to DB
+        1. Load existing annotation session from DB
+        2. For each point in the annotation session, apply the inverse transform to get the point in fixed space
+        3. Save the new points back to the DB as a new annotation session
+        4. If an annotation session with the same description exists, update it instead of creating a new one
+        5. Use hard coded annotator_id = 1 (Edward)
+        """
         
-        sqlController = SqlController(self.moving) 
-        scale_xy = sqlController.scan_run.resolution
-        z_scale = sqlController.scan_run.zresolution
-        id = 8357 # Get the annotation session ID from the database
-        annotation_session = sqlController.get_annotation_by_id(id)
-        childJsons = annotation_session.annotation['childJsons']
+        transform = load_transformation(self.moving, self.z_um, self.xy_um)
+        if transform is None:
+            print('No transformation found, exiting')
+            return
+        sqlController = SqlController(self.moving)
+        id = self.annotation_id
+        annotator_id = 1 # Hard coded to edward
+        existing_annotation_session = sqlController.get_annotation_by_id(id)
+        if existing_annotation_session is None:
+            print(f'No annotation session found for id {id}, exiting')
+            return
+        label_objects = existing_annotation_session.labels
+        labels = [label_object.label for label_object in label_objects]
+        childJsons = existing_annotation_session.annotation['childJsons']
+        json_entry = {}
         rows = []
-        polygons = defaultdict(list)
+        props = ["#00FF00", 1, 1, 5, 3, 1]
+        parentAnnotationId = random_string()
         for child in childJsons:
-            for i, row in enumerate(child['childJsons']):
-                x,y,z = row['pointA']
-                rows.append((x,y,z))
+            if 'point' in child:
+                xm0, ym0, zm0 = child['point'] # data is in meters
 
-        # Create a dataframe of the points. Note all data in the DB is in meters
-        df = pd.DataFrame(rows, columns=['xm','ym','zm'])
+                xm0 *= M_UM_SCALE # in µm
+                ym0 *= M_UM_SCALE # in µm
+                zm0 *= M_UM_SCALE # in µm
+                
+                xt, yt, zt = transform.GetInverse().TransformPoint((xm0, ym0, zm0)) # transformed data to fixed space in µm
+                #xf, yf, zf = fixed.TransformPhysicalPointToIndex((xt, yt, zt)) # put in 10um fixed space
+                if self.debug:
+                    print(f"Transformed 10(µm) [{xt//10}, {yt//10}, {zt//10}],")
+                
+                xm = xt / M_UM_SCALE # back to meters
+                ym = yt / M_UM_SCALE
+                zm = zt / M_UM_SCALE
+                
+                rows.append({'point': [xm, ym, zm], 'type': 'point', 'parentAnnotationId': parentAnnotationId, 'props': props})
+        if self.debug:
+            return        
+        json_entry["source"] = np.min([row["point"] for row in rows], axis=0).tolist()
+        json_entry["centroid"] = np.mean([row["point"] for row in rows], axis=0).tolist()
+        json_entry["childrenVisible"] = True
+        json_entry["type"] = "cloud"
+        description = existing_annotation_session.annotation.get("description", f"{self.moving}-Allen data")
+        json_entry["description"] = description
+        json_entry["props"] = props
+        json_entry["childJsons"] = rows
         
+        try:
+            annotation_session = (
+                self.sqlController.session.query(AnnotationSession)
+                .filter(AnnotationSession.active == True)
+                .filter(AnnotationSession.FK_user_id == annotator_id)
+                .filter(AnnotationSession.FK_prep_id == self.moving)
+                .filter(AnnotationSession.annotation["description"] == description)
+                .one_or_none()
+            )
+        except Exception as e:
+            print(f"Found more than one structure for {self.moving} {description}. Exiting program, please fix")
+            print(e)
+            exit(1)
 
-        # create colums that are in neuroglancer coordinates
-        # scaling_factor is just 1 for most cases, unless you downsampled the data
-        df['xng'] = df['xm'] * M_UM_SCALE / (scale_xy * self.scaling_factor)
-        df['yng'] = df['ym'] * M_UM_SCALE / (scale_xy * self.scaling_factor)
-        df['zng'] = df['zm'] * M_UM_SCALE / z_scale * self.scaling_factor
+        
+        if annotation_session is None:
+            print(f'Inserting {self.moving} with {description}')
+            
+            try:
+                self.sqlController.insert_annotation_with_labels(
+                    FK_user_id=annotator_id,
+                    FK_prep_id=self.moving,
+                    annotation=json_entry,
+                    labels=labels)
+            except sqlalchemy.exc.OperationalError as e:
+                print(f"Operational error inserting annotation: {e}")
+                self.sqlController.session.rollback()
+            
+        else:                
+            update_dict = {'annotation': json_entry}
+            print(f'Updating {self.moving} session {annotation_session.id} with {description}')
+            self.sqlController.update_session(annotation_session.id, update_dict=update_dict)
 
-        print(df.head())
-
-
-        for (_, row) in df.iterrows():
-            x = row['xng']
-            y = row['yng']
-            z = int(round(row['zng']))
-            polygons[z].append((x, y))
-
-        # this is where you can test for points within the polygons
-        test_x = 6809
-        test_y = 1054
-        for section, points in tqdm(polygons.items()):
-            is_in_polygon = point_in_polygon(test_x, test_y, points)
-            print(f'section {section} has {len(points)} points,  and test_point is in polygon: {is_in_polygon}')
+        print('\nfinished processing points')
 
 
     def check_status(self):
         """Starter method to check for existing directories and files
         """
         status = []
-        
+        """Fixed"""
         if self.fixed is not None:
             if os.path.exists(self.fixed_volume_path):
                 status.append(f'\tFixed volume at {self.fixed_volume_path}')
                 arr = read_image(self.fixed_volume_path)
                 status.append(f'\t\tshape={arr.shape} dtype={arr.dtype}')
             else:
-                status.append(f'\tFixed volume at {self.fixed_volume_path} does not exist')
+                status.append(f'\tNo fixed volume at {self.fixed_volume_path}')
 
+            if os.path.exists(self.fixed_nii_path):
+                status.append(f'\tFixed nii volume at {self.fixed_nii_path}')
+                arr = sitk.ReadImage(self.fixed_nii_path)
+                status.append(f'\t\tshape={arr.GetSize()} dtype={arr.GetPixelIDTypeAsString()}')
+                status.append(f'\t\tspacing={arr.GetSpacing()} origin={arr.GetOrigin()}')
+            else:
+                status.append(f'\tNo fixed nii volume at {self.fixed_nii_path}')
+
+        """Moving"""
         if os.path.exists(self.moving_volume_path):
             status.append(f'\tMoving volume at {self.moving_volume_path}')
             arr = read_image(self.moving_volume_path)
             status.append(f'\t\tshape={arr.shape} dtype={arr.dtype}')
         else:
-            status.append(f'\tMoving volume at {self.moving_volume_path} does not exist')
+            status.append(f'\tNo moving volume at {self.moving_volume_path}')
 
+        if os.path.exists(self.moving_nii_path):
+            status.append(f'\tMoving nii volume at {self.moving_nii_path}')
+            arr = sitk.ReadImage(self.moving_nii_path)
+            status.append(f'\t\tshape={arr.GetSize()} dtype={arr.GetPixelIDTypeAsString()}')
+            status.append(f'\t\tspacing={arr.GetSpacing()} origin={arr.GetOrigin()}')
+        else:
+            status.append(f'\tNo moving nii volume at {self.moving_nii_path}')
+
+        """Registration Results"""
         result_path = os.path.join(self.registration_output, self.registered_volume)
         if os.path.exists(result_path):
             status.append(f'\tRegistered volume at {result_path}')

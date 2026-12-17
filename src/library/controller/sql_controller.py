@@ -9,9 +9,10 @@ import sys
 import numpy as np
 from collections import OrderedDict
 from sqlalchemy.orm.exc import NoResultFound
-from sqlalchemy import create_engine, func
+from sqlalchemy import create_engine, func, delete
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.orm import scoped_session
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 import urllib
 
@@ -22,7 +23,7 @@ from library.controller.histology_controller import HistologyController
 from library.controller.scan_run_controller import ScanRunController
 from library.controller.sections_controller import SectionsController
 from library.controller.slide_tif_controller import SlideCZIToTifController
-from library.controller.ng_state_controller import NeoroglancerStateController
+from library.controller.ng_state_controller import NeuroglancerStateController
 from library.database_model.scan_run import ScanRun
 from library.database_model.histology import Histology
 
@@ -35,7 +36,7 @@ except ImportError as fe:
 
 
 class SqlController(AnnotationSessionController, AnimalController, ElastixController, HistologyController,
-                     ScanRunController, SectionsController, SlideCZIToTifController, NeoroglancerStateController):
+                     ScanRunController, SectionsController, SlideCZIToTifController, NeuroglancerStateController):
     """ This is the base controller class for all things SQL.  
     Each parent class of SqlController would correspond to one table in the database, and include all the 
     methods to interact with that table
@@ -144,9 +145,9 @@ class SqlController(AnnotationSessionController, AnimalController, ElastixContro
         exec(f'from {model.__module__} import {model.__name__}')
         for key, value in search_dictionary.items():
             query_start = eval(f'query_start.filter({model.__name__}.{key}=="{value}")')
-        return query_start.one()
+        return query_start.one_or_none()
     
-    def row_exists(self,search_dictionary,model):
+    def row_exists(self, search_dictionary:dict, model:object):
         """check if a specific row exist in a table
 
         
@@ -156,25 +157,8 @@ class SqlController(AnnotationSessionController, AnimalController, ElastixContro
         :return boolean: whether the row exists
         """
 
-        return self.get_row(search_dictionary,model) is not None
+        return self.get_row(search_dictionary, model)
     
-    def query_row(self, model, search_dictionary):
-        """
-        Queries a single row from the database based on the provided search criteria.
-
-        Args:
-            search_dictionary (dict): A dictionary where the keys are the column names and the values are the values to search for.
-            model (Base): The SQLAlchemy model class to query.
-
-        Returns:
-            model: The first row that matches the search criteria, or None if no match is found.
-        """
-
-        query_start = self.session.query(model)
-        exec(f'from {model.__module__} import {model.__name__}')
-        for key, value in search_dictionary.items():
-            query_start = eval(f'query_start.filter({model.__name__}.{key}=="{value}")')
-        return query_start.first()
     
     def delete_row(self, model, search_dictionary):
         """
@@ -191,6 +175,17 @@ class SqlController(AnnotationSessionController, AnimalController, ElastixContro
         row = self.get_row(search_dictionary, model)
         self.session.delete(row)
         self.session.commit()
+
+
+    def delete_rows_by_foreign_key(self, model, foreign_key_column, foreign_key_value):
+        # Delete all child records matching a single foreign key
+        try:
+            stmt = delete(model).where(getattr(model, foreign_key_column) == foreign_key_value)
+            self.session.execute(stmt)
+            self.session.commit()
+        except SQLAlchemyError as e:
+            self.session.rollback()
+            print(f"Delete failed: {e}")
 
     def query_one_with_filters_and_sum(self, model, filters: dict, sum_columns: list, group_by_columns: list):
         """

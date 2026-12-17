@@ -27,6 +27,7 @@ ORIGINAL_ATLAS = 'AtlasV7'
 NEW_ATLAS = 'AtlasV8'
 RESOLUTION = 0.452
 ALLEN_UM = 10
+BAD_KEYS = ('10N_L')
 
 def order_points_concave_hull(points, alpha=1.0):
     """Return points ordered along a concave hull using alpha shape."""
@@ -319,14 +320,17 @@ def affine_transform_point(point: list, matrix: np.ndarray) -> np.ndarray:
     return transformed_point[:3]
 
 def affine_transform_volume(volume: np.ndarray, matrix: np.ndarray) -> np.ndarray:
-    """Apply an affine transformation to a 3D volume."""
+    """
+    Apply an affine transformation to a 3D volume.
+    order = 0 for nearest neighbor interpolation, for binary masks
+    """
     if matrix.shape != (4, 4):
         raise ValueError("Matrix must be a 4x4 numpy array")
-    translation = (matrix[..., 3][0:3])
-    #translation = 0
+    #translation = (matrix[..., 3][0:3])
+    translation = (0,0,0)
     matrix = matrix[:3, :3]
-    transformed_volume = affine_transform(volume, matrix, offset=translation, order=1)
-    return transformed_volume
+    transformed = affine_transform(volume.astype(np.float32), matrix, offset=translation, order=0, mode='constant', cval=0)
+    return (transformed > 0.05).astype(np.uint8)
 
 def affine_transform_points(polygons: defaultdict, matrix: np.ndarray) -> defaultdict:
     """
@@ -389,6 +393,23 @@ def list_raw_coms(animal, scaling_factor=1):
         coms[k] = v
 
     return coms
+
+def get_origins(animal, scale=1):
+    """
+    Fetches the origins from disk. The data is already scaled to 10um.
+    """
+    
+    origins = {}
+    dirpath = f'/net/birdstore/Active_Atlas_Data/data_root/atlas_data/{animal}/origin'
+    if not os.path.exists(dirpath):
+        return origins
+    files = sorted(os.listdir(dirpath))
+    for file in files:
+        structure = Path(file).stem
+        filepath = os.path.join(dirpath, file)
+        origin = np.loadtxt(filepath)
+        origins[structure] = origin * scale
+    return origins
 
 
 def fetch_coms(animal, scaling_factor=1):
@@ -492,10 +513,10 @@ def get_affine_transformation(moving_name, fixed_name='Allen', scaling_factor=1)
         moving_all = fetch_coms(moving_name, scaling_factor=scaling_factor)
         fixed_all = list_coms(fixed_name, scaling_factor=scaling_factor)
 
-        bad_keys = ('RtTg', 'AP')
+       
 
         common_keys = list(moving_all.keys() & fixed_all.keys())
-        good_keys = set(common_keys) - set(bad_keys)
+        good_keys = set(common_keys) - set(BAD_KEYS)
 
         moving_src = np.array([moving_all[s] for s in good_keys])
         fixed_src = np.array([fixed_all[s] for s in good_keys])
@@ -809,12 +830,12 @@ def adjust_volume(volume, allen_id):
     """
     The commands below produce really nice STLs
     """
-    upper = np.quantile(volume, 0.85)
     try:
         volume = gaussian(volume, 2.0)
     except Exception as e:
         print(f"Gaussian smoothing failed: {e}")
         pass
+    upper = np.quantile(volume, 0.85)
     volume[(volume > upper) ] = allen_id
     volume[(volume != allen_id)] = 0
     if allen_id == 255:
@@ -1001,73 +1022,6 @@ def get_evenly_spaced_vertices_from_slice(mask):
 
     return vertices
 
-
-def get_evenly_spaced_vertices(vertices: list, num_points=20) -> np.ndarray:
-    """
-    Returns a specified number of evenly spaced points along the perimeter of a polygon.
-
-    Args:
-        vertices (list of tuple): List of (x, y) tuples representing the polygon vertices.
-        num_points (int): The number of evenly spaced points to return.
-
-    Returns:
-        list of tuple: List of (x, y) tuples representing the evenly spaced points.
-    """
-    # Close the polygon if it's not already closed
-
-
-    if not isinstance(vertices, list):
-        if isinstance(vertices, np.ndarray):
-            #non_zero_coords = np.argwhere(vertices != 0)
-            non_zero_coords = get_edge_coordinates(vertices)
-            vertices = [tuple(row) for row in non_zero_coords]
-            #return vertices
-
-
-    if not isinstance(vertices[0], tuple) and len(vertices[0]) != 2:
-        print("Vertices[0] should be a list of tuples.")
-        print(type(vertices[0]), len(vertices[0]))
-        exit(1)
-    
-    if vertices[0] != vertices[-1]:
-        vertices.append(vertices[0])
-
-    # Calculate distances between consecutive vertices
-    distances = [np.linalg.norm(np.subtract(vertices[i+1], vertices[i])) for i in range(len(vertices)-1)]
-    perimeter = sum(distances)
-
-    # Total length between each evenly spaced point
-    try:
-        step = perimeter / num_points
-    except TypeError as te:
-        print(f"Error in calculating step size: {te}")
-        print(f"perimeter = {perimeter}")
-        print(f"num_points = {num_points}")
-        exit(1)
-
-    # Generate points
-    result = []
-    current_distance = 0
-    i = 0
-    while len(result) < num_points:
-        start = np.array(vertices[i])
-        end = np.array(vertices[i+1])
-        segment_length = distances[i]
-
-        while current_distance + segment_length >= len(result) * step:
-            t = ((len(result) * step) - current_distance) / segment_length
-            point = start + t * (end - start)
-            result.append(tuple(point))
-
-            if len(result) == num_points:
-                break
-
-        current_distance += segment_length
-        i += 1
-        if i >= len(distances):  # Safety break in case of rounding issues
-            break
-
-    return result
 
 """Below are some functions that might come in handy later"""
 def filter_top_n_values(volume: np.ndarray, n: int, set_value: int = 1) -> np.ndarray:
@@ -1364,4 +1318,147 @@ def average_transforms(transforms):
         np.mean(tx), np.mean(ty), np.mean(tz)
     ])
     return avg
+
+
+def average_volumes_with_fiducials(volumes, fiducials_list, transform_type="rigid"):
+    """
+    Average multiple 3D volumes by aligning them with rigid transforms derived from fiducial points.
+
+    Parameters
+    ----------
+    volumes : list of sitk.Image
+        List of 3D image volumes to be averaged.
+    fiducials : list of np.ndarray
+        List of Nx3 numpy arrays containing corresponding fiducial points for each volume.
+        fiducials[i][k] == the k-th fiducial in volume[i].
+    reference_index : int
+        Index of the volume to use as the reference space.
+
+    Returns
+    -------
+    sitk.Image
+        A 3D volume representing the average of all aligned volumes.
+    """
+
+    # Reference image and fiducials
+    images = [sitk.ReadImage(vol) for vol in volumes]
+    reference_index, reference_image = max(enumerate(images), key=lambda img: np.prod(img[1].GetSize()))
+    #fixed_image = sitk.ReadImage(volumes[0])
+    fixed_points = fiducials_list[0]
+
+    # Accumulator volume
+    acc = sitk.Image(reference_image.GetSize(), sitk.sitkFloat32)
+    acc.CopyInformation(reference_image)
+
+    initializer = sitk.LandmarkBasedTransformInitializerFilter()
+
+    if transform_type == "rigid":
+        tx = sitk.VersorRigid3DTransform()
+    elif transform_type == "affine":
+        tx = sitk.AffineTransform(3)
+    else:
+        raise ValueError("transform_type must be 'rigid' or 'affine'.")
+
+    initializer.SetTransform(tx)
+    # metric: sum of squared distances
+    initializer.SetMetricAsEuclideanDistance()
+
+    # optimizer
+    initializer.SetOptimizerAsGradientDescent(learningRate=1.0,
+                                      numberOfIterations=200,
+                                      convergenceMinimumValue=1e-6,
+                                      convergenceWindowSize=10)
+    
+
+    for i in range(1, len(volumes)):
+        print(f"Processing volume {i} ...")
+        moving_img = sitk.ReadImage(volumes[i])
+        moving_points = fiducials_list[i]        
+        final_tx = initializer.Execute(fixed_points, moving_points)
+        # Resample image to reference grid
+        resampler = sitk.ResampleImageFilter()
+        resampler.SetReferenceImage(reference_image)
+        resampler.SetInterpolator(sitk.sitkLinear)
+        resampler.SetTransform(final_tx)
+
+        moved_img = resampler.Execute(moving_img)
+
+        # accumulate
+        acc += sitk.GetArrayFromImage(moved_img)
+        count += 1
+
+    # ---------------------------------------
+    # Return averaged volume in SimpleITK form
+    # ---------------------------------------
+    avg_array = acc / count
+    avg_img = sitk.GetImageFromArray(avg_array)
+    avg_img.CopyInformation(reference_image)
+
+    return avg_img
+
+def sitk_affine_to_matrix4x4(tx: sitk.Transform):
+    params = list(tx.GetParameters())
+    
+    # First 9 values → affine matrix
+    A = np.array(params[:9]).reshape(3,3)
+
+    # Last 3 values → translation
+    t = np.array(params[9:12]).reshape(3)
+
+    # Build homogeneous 4×4
+    M = np.eye(4)
+    M[:3,:3] = A
+    M[:3, 3] = t
+
+    return M
+
+def get_3d_bounding_box(mask_3d):
+  """
+  Calculates the bounding box of a 3D binary mask.
+
+  Args:
+    mask_3d: A 3D numpy array representing the binary mask (True/False or 1/0).
+
+  Returns:
+    A tuple of (z_min, z_max, y_min, y_max, x_min, x_max) coordinates.
+    Returns None if the mask is empty (all background).
+  """
+  # Get the coordinates of all foreground pixels
+  # The order of coordinates from np.where is (z_coords, y_coords, x_coords)
+  coords = np.argwhere(mask_3d)
+
+  # Check if the mask is empty
+  if coords.size == 0:
+    return None
+
+  # Find the minimum and maximum coordinates along each axis
+  z_min, y_min, x_min = coords.min(axis=0)
+  z_max, y_max, x_max = coords.max(axis=0)
+
+  # The bounding box is usually represented by the min/max coordinates
+  # or as min corner and dimensions. This returns the min/max coordinates.
+  return (z_min, z_max, y_min, y_max, x_min, x_max)
+
+def numpy2sitk_dtype(np_dtype):
+    """Convert numpy dtype to SimpleITK pixel type."""
+    dtype_str = str(np_dtype)
+
+    str_2_sitk_pixel_type = {
+        "uint8": sitk.sitkUInt8, # the key is arbitrary so could have been "np_uint8"
+        "uint16": sitk.sitkUInt16,
+        "uint32": sitk.sitkUInt32,
+        "uint64": sitk.sitkUInt64,
+        "int8": sitk.sitkInt8,
+        "int16": sitk.sitkInt16,
+        "int32": sitk.sitkInt32,
+        "int64": sitk.sitkInt64,
+        "float32": sitk.sitkFloat32,
+        "float64": sitk.sitkFloat64,
+        "complex64": sitk.sitkComplexFloat32,
+        "complex128": sitk.sitkComplexFloat64,
+    }
+    
+    if dtype_str not in str_2_sitk_pixel_type:
+        raise ValueError(f"Unsupported numpy dtype: {np_dtype}")
+    return str_2_sitk_pixel_type[dtype_str]
 

@@ -126,7 +126,7 @@ class NumpyToNeuroglancer():
         self.num_channels = num_channels
 
 
-    def init_precomputed(self, path: str, volume_size, starting_points=None) -> None:
+    def init_precomputed(self, path: str, volume_size, encoding='raw', starting_points=None) -> None:
         """Initializes 'precomputed' cloud volume format (directory 
         holding multiple volumes)
 
@@ -135,12 +135,13 @@ class NumpyToNeuroglancer():
         :param starting_points: initial starting points
         :param progress_id: progress ID
         """
+        # Each shard spans 2048 x 2048 x 64 voxels (8 x 8 x 4 = 256 chunks = 512 MiB raw)
 
         info = CloudVolume.create_new_info(
             num_channels=self.num_channels,
             layer_type=self.layer_type,  # 'image' or 'segmentation'
             data_type=self.data_type,  #
-            encoding='raw',  # other options: 'jpeg', 'compressed_segmentation' (req. uint32 or uint64)
+            encoding=encoding,  # other options: 'jpeg', 'compressed_segmentation' (req. uint32 or uint64)
             resolution=self.scales,  # Size of X,Y,Z pixels in nanometers,
             voxel_offset=self.offset,  # values X,Y,Z values in voxels
             chunk_size=self.chunk_size,  # rechunk of image X,Y,Z in voxels
@@ -312,7 +313,8 @@ class NumpyToNeuroglancer():
             progress_file = os.path.join(progress_dir, os.path.basename(infile))
         
             if os.path.exists(progress_file):
-                print(f"Section {index} has already been processed, skipping.")
+                if self.debug:
+                    print(f"Section {index} has already been processed, skipping.")
                 return
 
             img = read_image(infile)
@@ -350,7 +352,7 @@ class NumpyToNeuroglancer():
         :param file_key: file_key: tuple
         """
 
-        debug = True
+        debug = False
 
         index, infile, orientation, progress_dir, scaling_factor = file_key
         basefile = os.path.basename(infile)
@@ -372,8 +374,7 @@ class NumpyToNeuroglancer():
                 width, height = im.size
                 im = im.resize((width//scaling_factor, height//scaling_factor))
                 #img = resize(img, orientation, anti_aliasing=True)
-            img = np.array(im)
-            img = img.astype(MESHDTYPE)
+            img = np.array(im, dtype=MESHDTYPE)
         except:
             print(f'could not resize {basefile} with shape={img.shape} to new shape={orientation}')
             return

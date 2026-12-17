@@ -6,7 +6,6 @@ The libraries are contained within the SimpleITK-SimpleElastix library
 
 import os
 import inspect
-import glob
 import shutil
 import sys
 import numpy as np
@@ -23,7 +22,6 @@ from library.image_manipulation.filelocation_manager import ALIGNED, CLEANED_DIR
 from library.utilities.utilities_process import read_image, test_dir, use_scratch_dir, write_image
 from library.utilities.utilities_registration import (
     align_image_to_affine,
-    create_affine_parameters,
     create_rigid_parameters,
     parameters_to_rigid_transform,
     rescale_transformations,
@@ -38,41 +36,27 @@ class ElastixManager():
     All methods relate to aligning images in stack
     """
 
-
     def create_within_stack_transformations(self):
-        """Calculate and store the rigid transformation using elastix.  
-        The transformations are calculated from the next image to the previous
-        This is done in a simple loop with no workers. Usually takes
-        up to an hour to run for a stack. It only needs to be run once for
-        each brain. 
-        If cuda and GPU is available, we will use it, otherwise don't. 
-        Home computers may not have a GPU
+        """Calculate and store the rigid transformation
         """
 
-        if self.debug:
-            # Dynamically get the current function's name
-            current_function_name = inspect.currentframe().f_code.co_name
-            print(f"DEBUG: {self.__class__.__name__}::{current_function_name} START with iteration={self.iteration}")
-
         files, nfiles, *_ = test_dir(self.animal, self.input, self.section_count, True, same_size=True)
-        
+
         self.fileLogger.logevent(f"Input FOLDER (COUNT): {self.input} ({nfiles=})")
-        
-        for i in tqdm(range(1, nfiles), desc="Creating within stack transformations"):
+
+        for i in range(1, nfiles):
             fixed_index = os.path.splitext(files[i - 1])[0]
             moving_index = os.path.splitext(files[i])[0]
             if not self.sqlController.check_elastix_row(self.animal, moving_index, self.iteration):
                 rotation, xshift, yshift, metric = self.align_images_elastix(fixed_index, moving_index)
-                #rotation, xshift, yshift, metric = self.register_sections(fixed_index, moving_index)
-                
                 self.sqlController.add_elastix_row(self.animal, moving_index, rotation, xshift, yshift, metric, self.iteration)
 
     def cleanup_fiducials(self):
         self.registration_output = os.path.join(self.fileLocationManager.prep, 'registration')
+        print(f'Removing points from {self.registration_output}')
         for f in Path(self.registration_output).glob('*_points.txt'):
             try:
                 f.unlink()
-                print(f'Removing {f}')
             except OSError as e:
                 print("Error: %s : %s" % (f, e.strerror))
         self.sqlController.delete_elastix_iteration(self.animal, iteration=REALIGNED)
@@ -102,11 +86,9 @@ class ElastixManager():
             print(f'Removing {progress_dir}')
             shutil.rmtree(progress_dir)
 
-
     def create_fiducial_points(self):
         """ Yanks the fiducial points from the database and writes them to a file
         """
-
 
         fiducials = self.sqlController.get_fiducials(self.animal, self.debug)
         nchanges = len(fiducials)
@@ -126,64 +108,103 @@ class ElastixManager():
                     f.write(f'{x} {y}')
                     f.write('\n')
 
+    def affine_align_stack(self):
+        pass
 
-    def register_sections(self, fixed_index: str, moving_index: str) -> tuple[float, float, float, float]:
+
+
+
+    def align_images_sitk(self, fixed_index: str, moving_index: str) -> tuple[float, float, float, float]:
         # Load fixed and moving images
+        def load_coordinates(filename):
+            """Open a file containing x,y coordinates, skipping lines that don't have exactly two values."""
+            coordinates = []
+            with open(filename, 'r') as file:
+                for line in file:
+                    # Strip whitespace and split by comma
+                    parts = line.strip().split(' ')
+                    
+                    # Skip empty lines or lines that don't have exactly an x and y value
+                    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+                        continue
+                        
+                    try:
+                        # Convert coordinate values to float and add to the list
+                        x, y = float(parts[0]), float(parts[1])
+                        coordinates.extend((x, y))
+                    except ValueError:
+                        # Skips line if the values cannot be converted to numbers
+                        continue
+                        
+            return coordinates        
+        
         fixed_file = os.path.join(self.input, f"{fixed_index}.tif")
-        fixed_image = sitk.ReadImage(fixed_file, sitk.sitkFloat32)
+        fixed = sitk.ReadImage(fixed_file, sitk.sitkFloat32)
+
         moving_file = os.path.join(self.input, f"{moving_index}.tif")
-        moving_image = sitk.ReadImage(moving_file, sitk.sitkFloat32)
+        moving = sitk.ReadImage(moving_file, sitk.sitkFloat32)
 
-        # Initial alignment of the centers of the two volumes
-        initial_transform = sitk.CenteredTransformInitializer(
-            fixed_image, 
-            moving_image, 
-            sitk.Euler2DTransform(),
-            sitk.CenteredTransformInitializerFilter.MOMENTS
-        )
-
+        fixed_point_file = os.path.join(self.registration_output, f'{fixed_index}_points.txt')
+        moving_point_file = os.path.join(self.registration_output, f'{moving_index}_points.txt')
+        num_points = 0
+        if os.path.exists(fixed_point_file) and os.path.exists(moving_point_file):
+            #print(f'Found fixed point file: {os.path.basename(os.path.normpath(fixed_point_file))}', end=" ")
+            #print(f'and moving point file: {os.path.basename(os.path.normpath(moving_point_file))}', end=" ")
+            fixed_landmarks = load_coordinates(filename=fixed_point_file)
+            moving_landmarks = load_coordinates(filename=moving_point_file)
+            #print(f'number of fixed landmarks {len(fixed_landmarks)} number of moving landmarks {len(moving_landmarks)}')
+            num_points = len(moving_landmarks) // 2
+            initial_transform = self.transform_method
+            initial_transform = sitk.LandmarkBasedTransformInitializer(
+                initial_transform,
+                fixed_landmarks,
+                moving_landmarks,
+            )
+            print(f'initial transform params {initial_transform.GetParameters()}')
+            #new_transform = remove_center_from_transfrom(initial_transform)
+            rotation, xshift, yshift = initial_transform.GetParameters()
+            return float(rotation), float(xshift), float(yshift), float(0)
+        else:
+            # Initial alignment of the centers of the two volumes
+            initial_transform = sitk.CenteredTransformInitializer(
+                fixed, 
+                moving, 
+                self.transform_method,
+                sitk.CenteredTransformInitializerFilter.GEOMETRY
+            )
+        if self.debug:
+            return initial_transform
         # Set up the registration method
-        R = sitk.ImageRegistrationMethod()
-        R.SetMetricAsMattesMutualInformation(numberOfHistogramBins=50)
-
-        R.SetMetricSamplingStrategy(R.RANDOM)
-        R.SetMetricSamplingPercentage(0.8)
-        # Optimizer
-        R.SetOptimizerAsRegularStepGradientDescent(
-            learningRate=2,
-            minStep=1e-4,
-            numberOfIterations=250,
-            gradientMagnitudeTolerance=1e-8
-        )
-        R.SetOptimizerScalesFromPhysicalShift()
-
-        # Interpolator
-        R.SetInterpolator(sitk.sitkLinear)
-
-        # Initial transform
-        R.SetInitialTransform(initial_transform, inPlace=False)
-        R.SetShrinkFactorsPerLevel([4, 2, 1])
-        R.SetSmoothingSigmasPerLevel([2, 1, 0])
-        R.SmoothingSigmasAreSpecifiedInPhysicalUnitsOn()
-
+        registration = sitk.ImageRegistrationMethod()
+        registration.SetMetricAsMattesMutualInformation()
+        registration.SetMetricSamplingStrategy(registration.RANDOM)
+        registration.SetMetricSamplingPercentage(0.1)
+        registration.SetInterpolator(sitk.sitkLinear)    
+        # Optimizer settings.
+        registration.SetOptimizerAsGradientDescent(
+            learningRate=1,
+            numberOfIterations=150,
+            convergenceMinimumValue=1e-6,
+            convergenceWindowSize=10)
+        # --- Setup Metric, Optimizer, & Interpolator ---
+        registration.SetOptimizerScalesFromPhysicalShift()
+        registration.SetShrinkFactorsPerLevel(shrinkFactors=[4, 2, 1])
+        registration.SetSmoothingSigmasPerLevel(smoothingSigmas=[2, 1, 0])
+        registration.SmoothingSigmasAreSpecifiedInPhysicalUnitsOn()
+        registration.SetInitialTransform(initial_transform, inPlace=False)
         # Execute registration
-        final_transform = R.Execute(fixed_image, moving_image)
-        metric_value = R.GetMetricValue()
-        rotation, xshift, yshift = final_transform.GetParameters()
-        return float(rotation), float(xshift), float(yshift), float(metric_value)
-    
+        final_transform = registration.Execute(fixed, moving)
+        print(f'Moving index={moving_index} with {num_points} points', end=" ")
+        print(f"Optimizer's stopping condition, {registration.GetOptimizerStopConditionDescription()}", end=" ")     
+        print(f"Metric: {registration.GetMetricValue():.6f}")
+        return final_transform
+
     def align_images_elastix(self, fixed_index: str, moving_index: str) -> tuple[float, float, float, float]:
         """
-        Aligns two images using the Elastix registration algorithm with GPU acceleration.
-        expected to replace 'align_elastix' (TESTING)
-        with gpu realign took 171.49 seconds.
-        without gpu realign took 1 hour(s) and 46 minute(s).
-        with gpu realign took 1 hour(s) and 46 minute(s).
 
         Args:
             fixed_index (str due to filename extraction): The index of the fixed image.
             moving_index (str due to filename extraction): The index of the moving image.
-            iteration (int): if > 0, we are re-aligning
 
         Returns:
             tuple: A tuple containing the rotation angle (R), translation in the x-axis (x), translation in the y-axis (y),
@@ -192,17 +213,20 @@ class ElastixManager():
         Raises:
             AssertionError: If the number of fixed points does not match the number of moving points.
         """
-        
+
         elastixImageFilter = sitk.ElastixImageFilter()
         fixed_file = os.path.join(self.input, f"{fixed_index}.tif")
-        fixed = sitk.ReadImage(fixed_file, self.pixelType)
+        fixed = sitk.ReadImage(fixed_file, sitk.sitkFloat32)
 
         moving_file = os.path.join(self.input, f"{moving_index}.tif")
-        moving = sitk.ReadImage(moving_file, self.pixelType)
+        moving = sitk.ReadImage(moving_file, sitk.sitkFloat32)
+        moving.SetSpacing((1.0, 1.0))
+        fixed.SetSpacing((1.0,1.0))
 
         # Set the images in the filter
         elastixImageFilter.SetFixedImage(fixed)
         elastixImageFilter.SetMovingImage(moving)
+
 
         rigid_params = create_rigid_parameters(elastixImageFilter)
         elastixImageFilter.SetParameterMap(rigid_params)
@@ -212,171 +236,64 @@ class ElastixManager():
             moving_point_file = os.path.join(self.registration_output, f'{moving_index}_points.txt')
             if os.path.exists(fixed_point_file) and os.path.exists(moving_point_file):
                 print(f'Found fixed point file: {os.path.basename(os.path.normpath(fixed_point_file))}', end=" ")
-                print(f'and moving point file: {os.path.basename(os.path.normpath(moving_point_file))}')
+                print(f'and moving point file: {os.path.basename(os.path.normpath(moving_point_file))}', end=" ")
                 with open(fixed_point_file, 'r') as fp:
                     fixed_count = len(fp.readlines())
                 with open(moving_point_file, 'r') as fp:
                     moving_count = len(fp.readlines())
                 assert fixed_count == moving_count, \
                         f'Error, the number of fixed points in {fixed_point_file} do not match {moving_point_file}'
-                
+                print(f'with {fixed_count - 1} points.')
+
                 elastixImageFilter.SetParameter("Registration", ["MultiMetricMultiResolutionRegistration"])
                 elastixImageFilter.SetParameter("Metric",  ["AdvancedMattesMutualInformation", "CorrespondingPointsEuclideanDistanceMetric"])
-                elastixImageFilter.SetParameter("Metric0Weight", ["0.25"]) # the weight of 1st metric for each resolution
-                elastixImageFilter.SetParameter("Metric1Weight",  ["0.75"]) # the weight of 2nd metric
+                elastixImageFilter.SetParameter("Metric0Weight", ["0.5"]) # the weight of 1st metric for each resolution
+                elastixImageFilter.SetParameter("Metric1Weight",  ["0.5"]) # the weight of 2nd metric
                 elastixImageFilter.SetFixedPointSetFileName(fixed_point_file)
                 elastixImageFilter.SetMovingPointSetFileName(moving_point_file)
             else:
                 return 0.0, 0.0, 0.0, 0.0
 
-        #total_voxels = np.prod(fixed.GetSize())
-        #n_samples = int(max(1000, min(int(total_voxels * 0.2), 2_000_000)))
-        # Set number of spatial samples and sampler type
-        #param_map["NumberOfSpatialSamples"] = [str(n_samples)]
-        #elastixImageFilter.SetParameter("NumberOfSpatialSamples", [str(n_samples)])
-        #param_map["ImageSampler"] = ["RandomCoordinate"]  # random sampling is more robust when tissue missing
 
         if self.debug:
             elastixImageFilter.SetParameter("MaximumNumberOfIterations",  ["500"])
+            print(f"Aligning {moving_index} to {fixed_index} with 500 iterations")
         else:
             elastixImageFilter.SetParameter("MaximumNumberOfIterations",  ["1500"])
 
         elastixImageFilter.SetLogToFile(True)
         elastixImageFilter.LogToConsoleOff()
-        
-        elastixImageFilter.SetOutputDirectory(self.logpath)        
+        self.logpath = os.path.join(self.fileLocationManager.prep, 'registration', 'iteration_logs')
+        os.makedirs(self.logpath, exist_ok=True)
+
+        #elastixImageFilter.SetOutputDirectory(self.logpath)        
 
         if self.debug and moving_index == '001':
             elastixImageFilter.PrintParameterMap()
-        
-        # Execute the registration on GPU
-        elastixImageFilter.Execute()
 
-        R, x, y = elastixImageFilter.GetTransformParameterMap()[0]["TransformParameters"]
-        metric = self.get_metric(self.logpath)
+        # Execute the registration on GPU
+        try:
+            elastixImageFilter.Execute()
+        except Exception as e:
+            print(f'Failed registation with {moving_index=}, {fixed_index=}')
+            print(e)
+            exit(0)
+        # Retrieve the resulting transform parameter map(s)
+        if self.debug:
+            transform_maps = elastixImageFilter.GetTransformParameterMap()
+            # Loop through resolutions/maps to inspect properties
+            for i, transform_map in enumerate(transform_maps):
+                print(f"--- Transform Map {i} ---")
+                # You can print the dictionary-like structure to search for metric/stopping status strings
+                for key, value in transform_map.items():
+                    print(f"{key}: {value}")        
+
+        #metric = self.get_metric(self.logpath)
+        metric = 0
+        R, x, y = elastixImageFilter.GetTransformParameterMap()[0]["TransformParameters"][0:3]
 
         return float(R), float(x), float(y), float(metric)
 
-    def align_elastix_with_affine(self, fixed_index, moving_index):
-        elastixImageFilter = sitk.ElastixImageFilter()
-        fixed_file = os.path.join(self.input, f"{fixed_index}.tif")
-        fixed = sitk.ReadImage(fixed_file, self.pixelType)
-
-        moving_file = os.path.join(self.input, f"{moving_index}.tif")
-        moving = sitk.ReadImage(moving_file, self.pixelType)
-        elastixImageFilter.SetFixedImage(fixed)
-        elastixImageFilter.SetMovingImage(moving)
-
-        defaultMap = elastixImageFilter.GetDefaultParameterMap("affine")
-        elastixImageFilter.SetParameterMap(defaultMap)
-        elastixImageFilter.LogToConsoleOff()
-        elastixImageFilter.PrintParameterMap()
-        elastixImageFilter.Execute()
-
-        results = elastixImageFilter.GetTransformParameterMap()[0]["TransformParameters"]
-        # rigid = ('0.00157607', '-0.370347', '-3.21588')
-        # affine = ('1.01987', '-0.00160559', '-0.000230038', '1.02641', '-1.98157', '-1.88057')
-        print(results)
-
-
-    def create_affine_transformations(self):
-
-        def get_elastix_filter():
-            elastixImageFilter = sitk.ElastixImageFilter()
-            affineParameterMap = create_rigid_parameters(elastixImageFilter, defaultPixelValue="0.0", debug=self.debug)
-            elastixImageFilter.SetParameterMap(affineParameterMap)
-            elastixImageFilter.LogToConsoleOff()
-            return elastixImageFilter
-
-        image_manager = ImageManager(self.input)
-        #transformation_to_previous_sec = {}
-        midpoint = image_manager.midpoint
-        print(f'midpoint={midpoint} midfile={image_manager.midfile}')
-        self.pixelType = sitk.sitkUInt16
-        files = image_manager.files
-        
-        #elastixImageFilter = sitk.ElastixImageFilter()
-        #bsplineParameterMap = sitk.GetDefaultParameterMap('bspline')
-        rigidParameterMap = sitk.GetDefaultParameterMap('rigid')
-        #affineParameterMap = sitk.GetDefaultParameterMap('affine')
-        #elastixImageFilter.SetParameterMap(rigidParameterMap)
-        #elastixImageFilter.AddParameterMap(bsplineParameterMap)
-
-        """
-        for i in range(midpoint, midpoint - 10, -1):
-            elastixImageFilter = get_elastix_filter()
-            print(f'i={i} file={files[i]}')
-            fixed_file = image_manager.files[i]
-            moving_file = image_manager.files[i - 1]
-            fixed = sitk.ReadImage(fixed_file, self.pixelType)
-            moving = sitk.ReadImage(moving_file, self.pixelType)
-            elastixImageFilter.SetFixedImage(fixed)
-            elastixImageFilter.SetMovingImage(moving)
-            elastixImageFilter.Execute()
-            infile = os.path.join(self.input, f"{str(i).zfill(3)}.tif")
-            outfile = os.path.join(self.output, f"{str(i).zfill(3)}.tif")            
-            try:
-                a11 , a12 , a21 , a22 , tx , ty = elastixImageFilter.GetTransformParameterMap()[0]["TransformParameters"]
-                R = np.array([[a11, a12], [a21, a22]], dtype=np.float64)
-                shift = image_manager.center + (float(tx), float(ty)) - np.dot(R, image_manager.center)
-                A = np.vstack([np.column_stack([R, shift]), [0, 0, 1]]).astype(np.float64)
-            except:
-                rotation , xshift , yshift = elastixImageFilter.GetTransformParameterMap()[0]["TransformParameters"]
-                A = parameters_to_rigid_transform(rotation, xshift, yshift, image_manager.center)
-
-            file_key = [infile, outfile, A, 0]
-            align_image_to_affine(file_key)
-        """
-        transformation_to_previous_sec = {}
-        
-        for i in tqdm(range(1, image_manager.len_files), desc="Creating affine transformations"):
-            fixed_index = os.path.splitext(image_manager.files[i - 1])[0]
-            moving_index = os.path.splitext(image_manager.files[i])[0]
-            elastixImageFilter = sitk.ElastixImageFilter()
-            fixed_file = os.path.join(self.input, f"{fixed_index}.tif")
-            fixed = sitk.ReadImage(fixed_file, self.pixelType)            
-            moving_file = os.path.join(self.input, f"{moving_index}.tif")
-            moving = sitk.ReadImage(moving_file, self.pixelType)
-            elastixImageFilter.SetFixedImage(fixed)
-            elastixImageFilter.SetMovingImage(moving)
-
-            affineParameterMap = create_affine_parameters(elastixImageFilter, defaultPixelValue="0.0", debug=self.debug)
-            elastixImageFilter.SetParameterMap(affineParameterMap)
-            elastixImageFilter.LogToConsoleOff()
-            #elastixImageFilter.PrintParameterMap()
-            elastixImageFilter.Execute()
-
-            a11 , a12 , a21 , a22 , tx , ty = elastixImageFilter.GetTransformParameterMap()[0]["TransformParameters"]
-            R = np.array([[a11, a12], [a21, a22]], dtype=np.float64)
-
-            shift = image_manager.center + (float(tx), float(ty)) - np.dot(R, image_manager.center)
-            A = np.vstack([np.column_stack([R, shift]), [0, 0, 1]]).astype(np.float64)
-            transformation_to_previous_sec[i] = A
-
-        for moving_index in tqdm(range(image_manager.len_files), desc="Applying affine transformations"):
-            filename = str(moving_index).zfill(3) + ".tif"
-            if moving_index == image_manager.midpoint:
-                transformation = np.eye(3)
-            elif moving_index < image_manager.midpoint:
-                T_composed = np.eye(3)
-                for i in range(image_manager.midpoint, moving_index, -1):
-                    T_composed = np.dot(
-                        np.linalg.inv(transformation_to_previous_sec[i]), T_composed
-                    )
-                transformation = T_composed
-            else:
-                T_composed = np.eye(3)
-                for i in range(image_manager.midpoint + 1, moving_index + 1):
-                    T_composed = np.dot(transformation_to_previous_sec[i], T_composed)
-                transformation = T_composed
-
-            # print(filename, transformation)
-            infile = os.path.join(self.input, filename)
-            outfile = os.path.join(self.output, filename)
-            fillcolor = 0
-            file_key = [infile, outfile, transformation, fillcolor]
-            align_image_to_affine(file_key)
-            #####self.transform_save_image(infile, outfile, transformation)
 
     def get_rotation_center(self):
         """return a rotation center for finding the parameters of a transformation from the transformation matrix
@@ -415,7 +332,7 @@ class ElastixManager():
         image_manager = ImageManager(self.fileLocationManager.get_directory(channel=1, downsample=True, inpath=CLEANED_DIR))
         center = image_manager.center
         midpoint = image_manager.midpoint 
-        print(f'Using get_transformations iteration={iteration} midfile={os.path.basename(image_manager.midfile)} with center at {center}')
+        #print(f'Using get_transformations iteration={iteration} midfile={os.path.basename(image_manager.midfile)} with center at {center}')
         len_files = len(image_manager.files)
         for i in range(1, len_files):                
             rotation, xshift, yshift = self.sqlController.get_elastix_row(self.animal, i, iteration)
@@ -435,11 +352,10 @@ class ElastixManager():
                 T_composed = np.eye(3)
                 for i in range(midpoint + 1, moving_index + 1):
                     T_composed = np.dot(transformation_to_previous_sec[i], T_composed)
-                
+
             transformations[filename] = T_composed
 
         return transformations
-
 
     def start_image_alignment(self):
         """align the full resolution tif images with the transformations provided.
@@ -457,18 +373,19 @@ class ElastixManager():
         transformations0 = self.get_transformations(iteration=ALIGNED)
         transformations1 = self.get_transformations(iteration=REALIGNED)
         transformations = {k: np.dot(transformations0[k], transformations1[k]) for k in transformations0}
+        #transformations = transformations1
 
         if self.downsample:
             transformations = rescale_transformations(transformations, 1)
         else:
             transformations = rescale_transformations(transformations, self.scaling_factor)
-        
+
         try:
             starting_files = os.listdir(self.input)
         except OSError:
             print(f"Error: Could not find the input directory: {self.input}")
             return
-        
+
         print(f"Alignment iteration={self.iteration}: images from {os.path.basename(self.input)} to {os.path.basename(self.output)}")
         print(f"Alignment file count: {len(starting_files)} with {len(transformations)} transforms")
 
@@ -478,9 +395,8 @@ class ElastixManager():
             print(f"Alignment input folder: {self.input}")
             print(f"Alignment output output: {self.output}")
             return
-        
-        self.align_images(transformations)
 
+        self.align_images(transformations)
 
     def get_alignment_status(self):
         """
@@ -494,7 +410,7 @@ class ElastixManager():
             str: The alignment status, either 'ALIGNED' or 'REALIGNED'. If neither condition is met, 
              returns None.
         """
-        
+
         iteration = None
         aligned_directory = self.fileLocationManager.get_directory(channel=self.channel, downsample=self.downsample, inpath='aligned')
         realigned_directory = self.fileLocationManager.get_directory(channel=self.channel, downsample=self.downsample, inpath='realigned')
@@ -578,15 +494,14 @@ class ElastixManager():
         workers = self.get_nworkers()
         self.run_commands_concurrently(tif_to_png, file_keys, workers)
 
-
     @staticmethod
     def get_metric(logpath):
         metric_value = None
-        filepath = os.path.join(logpath, 'IterationInfo.0.R4.txt')
+        filepath = os.path.join(logpath, 'IterationInfo.0.R5.txt')
         if os.path.exists(filepath):
             with open(filepath) as infile:
                 last_line = infile.readlines()[-1]
-                metric_value = last_line.split('\t')[1]
+                metric_value = last_line.split('\t')[2]
         if metric_value is None:
             metric_value = 0
         return metric_value
@@ -615,3 +530,114 @@ class ElastixManager():
                     d[key] = value
 
             return d
+
+    
+    def create_tissue_mask(self, image, threshold=10, index=None):
+        """
+        Create a mask to exclude empty regions.
+        Assumes background is near zero.
+        """
+        mask = sitk.BinaryThreshold(
+            image,
+            lowerThreshold=threshold,
+            upperThreshold=1e9,
+            insideValue=255,
+            outsideValue=0
+        )
+        eroder = sitk.GrayscaleErodeImageFilter()
+        eroder.SetKernelType(sitk.sitkBall)
+        eroder.SetKernelRadius(10)
+        eroded_img = eroder.Execute(mask)
+
+        mask = sitk.Cast(eroded_img, sitk.sitkUInt8)
+        if index is not None:
+            mask_dir = f"/net/birdstore/Active_Atlas_Data/data_root/pipeline_data/{self.animal}/preps/C1/thumbnail_mask"
+            os.makedirs(mask_dir, exist_ok=True)
+            mask_arr = sitk.GetArrayFromImage(mask)
+            mask_path = os.path.join(mask_dir, str(index).zfill(3) + ".tif")
+            write_image(mask_path, mask_arr)
+        return mask
+
+
+def rigid_composite_to_matrix3x3(transform: sitk.Transform) -> np.ndarray:
+    """
+    Converts a SimpleITK 2D composite transform (composed of rigid/Euler transforms) 
+    into a single 3x3 homogeneous transformation matrix.
+    """
+    # Initialize as an identity matrix
+    final_matrix = np.eye(3)
+    
+    # Check if it's a composite transform
+    if isinstance(transform, sitk.CompositeTransform):
+        num_transforms = transform.GetNumberOfTransforms()
+        
+        # SimpleITK evaluates composite transforms from back to front.
+        # To accumulate the matrices correctly (M_final = M_n * ... * M_2 * M_1),
+        # we iterate in reverse order of application (front to back in the stack).
+        for i in range(num_transforms):
+            sub_tx = transform.GetNthTransform(i)
+            sub_matrix = _euler2d_to_matrix3x3(sub_tx)
+            final_matrix = np.dot(sub_matrix, final_matrix)
+    else:
+        # Fallback if a single Euler2DTransform is passed directly
+        final_matrix = _euler2d_to_matrix3x3(transform)
+        
+    return final_matrix
+
+
+def _euler2d_to_matrix3x3(transform: sitk.Transform) -> np.ndarray:
+    """Helper to convert a single 2D rigid transform to a 3x3 matrix."""
+    # Ensure it's treated as an Euler2DTransform to access specific properties if needed,
+    # or use generic matrix/translation/center accessors.
+    rotation_matrix = np.array(transform.GetMatrix()).reshape(2, 2)
+    translation = np.array(transform.GetTranslation())
+    center = np.array(transform.GetCenter())
+    
+    # Calculate offset: T_total = translation + center - R * center
+    total_translation = translation + center - np.dot(rotation_matrix, center)
+    
+    matrix_3x3 = np.eye(3)
+    matrix_3x3[0:2, 0:2] = rotation_matrix
+    matrix_3x3[0:2, 2] = total_translation
+    
+    return matrix_3x3
+
+def matrix3x3_to_sitk_rigid2d(matrix_3x3):
+    """
+    Converts a 3x3 augmented linear transformation matrix (2D rotation + translation)
+    into a SimpleITK Euler2DTransform.
+    
+    Parameters:
+    -----------
+    matrix_3x3 : array-like or np.ndarray
+        A 3x3 homogeneous transformation matrix.
+        
+    Returns:
+    --------
+    sitk.Euler2DTransform
+        The initialized SimpleITK 2D rigid transform.
+    """
+    matrix_np = np.array(matrix_3x3, dtype=float)
+    
+    if matrix_np.shape != (3, 3):
+        raise ValueError("The homogeneous matrix must be exactly 3x3 for a 2D transform.")
+        
+    # 1. Extract the 2x2 rotation matrix (top-left block)
+    rotation_matrix = matrix_np[0:2, 0:2]
+    
+    # 2. Extract the translation vector (first two rows of the last column)
+    translation = matrix_np[0:2, 2]
+    
+    # Optional validation: Check if the 2x2 matrix is orthogonal (pure rotation)
+    if not np.allclose(np.dot(rotation_matrix.T, rotation_matrix), np.eye(2), atol=1e-5):
+        print("Warning: The extracted 2x2 matrix is not perfectly orthogonal. "
+              "SimpleITK will force-orthogonalize the rotation component.")
+        
+    # 4. Initialize the SimpleITK Euler2DTransform
+    rigid_transform = sitk.Euler2DTransform()
+    
+    # 5. Load parameters into the transform
+    rigid_transform.SetMatrix(rotation_matrix.ravel(), 1e-4)
+    rigid_transform.SetTranslation(tuple(translation))
+    
+    return rigid_transform

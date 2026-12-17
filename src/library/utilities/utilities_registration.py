@@ -18,15 +18,16 @@ regarding one particular parameter.
 """
 import os
 import sys
+import math
 import numpy as np
 from PIL import Image
 Image.MAX_IMAGE_PIXELS = None
 import tifffile
-from tifffile import imwrite
 from skimage import io
 from skimage.transform import EuclideanTransform, warp
 import numpy as np
 import cv2
+import SimpleITK as sitk
 # from pystackreg import StackReg
 from tqdm import tqdm
 
@@ -83,6 +84,7 @@ def parameters_to_rigid_transform(rotation, xshift, yshift, center):
     return T
 
 
+
 def create_rigid_parameters(elastixImageFilter, defaultPixelValue="0.0"):
     """
     Create and return a dictionary of rigid registration parameters for elastixImageFilter.
@@ -98,7 +100,7 @@ def create_rigid_parameters(elastixImageFilter, defaultPixelValue="0.0"):
 
     rigid_params = elastixImageFilter.GetDefaultParameterMap("rigid")
     rigid_params["AutomaticTransformInitialization"] = ["true"]
-    rigid_params["AutomaticTransformInitializationMethod"] = ["GeometricalCenter"]
+    rigid_params["AutomaticTransformInitializationMethod"] = ["MOMENTS"]
     rigid_params["FixedInternalImagePixelType"] = ["float"]
     rigid_params["MovingInternalImagePixelType"] = ["float"]
     rigid_params["FixedImageDimension"] = ["2"]
@@ -107,24 +109,30 @@ def create_rigid_parameters(elastixImageFilter, defaultPixelValue="0.0"):
     rigid_params["HowToCombineTransforms"] = ["Compose"]
     rigid_params["DefaultPixelValue"] = [defaultPixelValue]
     rigid_params["WriteResultImage"] = ["false"]    
-    rigid_params["WriteIterationInfo"] = ["true"]
+    rigid_params["WriteIterationInfo"] = ["false"]
     rigid_params["Resampler"] = ["DefaultResampler"]
     rigid_params["FixedImagePyramid"] = ["FixedSmoothingImagePyramid"]
     rigid_params["MovingImagePyramid"] = ["MovingSmoothingImagePyramid"]
     rigid_params["NumberOfResolutions"] = ["6"]
+    # the multi registration and metric really helps with the alignment
     rigid_params["Registration"] = ["MultiMetricMultiResolutionRegistration"]
+    rigid_params["Metric"] = ["NormalizedMutualInformation", "AdvancedNormalizedCorrelation", "AdvancedMattesMutualInformation"]
+    #rigid_params["Registration"] = ["MultiResolutionRegistration"]
+    #rigid_params["Metric"] = ["AdvancedMeanSquares"]
     rigid_params["Transform"] = ["EulerTransform"]
+    rigid_params["NumberOfHistogramBins"] = ["64"]
     rigid_params["AutomaticScalesEstimation"] = ["true"]
-    # the AdvancedMattesMutualInformation metric really helps with the alignment
-    rigid_params["Metric"] = ["AdvancedNormalizedCorrelation", "AdvancedMattesMutualInformation"]
+
     rigid_params["Optimizer"] = ["AdaptiveStochasticGradientDescent"]
     
     rigid_params["UseRandomSampleRegion"] = ["true"]
-    rigid_params["SampleRegionSize"] = ["50"]
-    rigid_params["ResultImageFormat"] = ["tif"]
-    rigid_params["Interpolator"] = ["NearestNeighborInterpolator"]
-    rigid_params["ResampleInterpolator"] = ["FinalNearestNeighborInterpolator"]
+    #rigid_params["SampleRegionSize"] = ["50"]
+    #rigid_params["ResultImageFormat"] = ["tif"]
+    rigid_params["Interpolator"] = ["LinearInterpolator"]
+    rigid_params["ResampleInterpolator"] = ["FinalBSplineInterpolator"]
     rigid_params["ImageSampler"] = ["Random"]
+    rigid_params["NumberOfSpatialSamples"] = ["10000"]
+    rigid_params["NewSamplesEveryIteration"] = ["true"]
 
     return rigid_params
 
@@ -407,7 +415,7 @@ def compute_rigid_transformations(input_path):
 
 
     # Initialize the StackReg object for rigid transformation
-    sr = StackReg(StackReg.RIGID_BODY)
+    #sr = StackReg(StackReg.RIGID_BODY)
 
     # Reference image
     reference_image = image_stack[reference_index]
@@ -440,9 +448,9 @@ def compute_rigid_transformations(input_path):
         else:
             reference_image = image_stack[i-1]
             # Compute the transformation matrix
-            transformation_matrix = sr.register(reference_image, moving_image)
+            #transformation_matrix = sr.register(reference_image, moving_image)
             #transformations.append(transformation_matrix)
-            transformations[key] = transformation_matrix
+            #transformations[key] = transformation_matrix
 
     return transformations
 
@@ -479,4 +487,196 @@ def find_matching_points(image1, image2):
     transformation_matrix = model.params
     # Apply the transformation to the second image
     aligned_image2 = warp(image2, inverse_map=model.inverse, output_shape=image1.shape)
+
+def estimate_translation(fixed, moving):
+    """
+    Estimate x,y translation using phase correlation.
+    
+    fixed: numpy array
+    moving: numpy array
+    """
+
+    # Convert to float32
+    fixed = sitk.GetArrayFromImage(fixed).astype(np.float32)
+    moving = sitk.GetArrayFromImage(moving).astype(np.float32)
+
+    shift, response = cv2.phaseCorrelate(
+        fixed,
+        moving
+    )
+
+    # OpenCV returns shift needed to align moving to fixed
+    tx, ty = shift
+
+    return tx, ty, response
+
+
+def create_initial_translation(tx, ty):
+    transform = sitk.TranslationTransform(2)
+    transform.SetOffset((-tx, -ty))
+    return transform
+
+def get_elastix_translation_rigid(parameters):
+    """
+    Combine elastix TranslationTransform followed by EulerTransform.
+    
+    Returns:
+        angle_degrees
+        total_tx
+        total_ty
+    """
+
+    # First transform: translation
+    translation = parameters[0]["TransformParameters"]
+
+    t1 = np.array([
+        float(translation[0]),
+        float(translation[1])
+    ])
+
+
+    # Second transform: rigid Euler
+    rigid = parameters[1]["TransformParameters"]
+
+    angle = float(rigid[0])
+
+    t2 = np.array([
+        float(rigid[1]),
+        float(rigid[2])
+    ])
+
+
+    # Rotation matrix
+    c = math.cos(angle)
+    s = math.sin(angle)
+
+    R = np.array([
+        [c, -s],
+        [s,  c]
+    ])
+
+
+    # Elastix Euler transform rotates around center.
+    # Need center of rotation
+    center = np.array([
+        float(parameters[1]["CenterOfRotationPoint"][0]),
+        float(parameters[1]["CenterOfRotationPoint"][1])
+    ])
+
+
+    # Apply:
+    # T = R*x + (R*t1 - R*c + c + t2)
+
+    total_translation = (
+        R @ t1
+        - R @ center
+        + center
+        + t2
+    )
+
+
+    return (
+        angle,
+        total_translation[0],
+        total_translation[1]
+    )
+
+
+#!/usr/bin/env python3
+
+"""
+Convert a directory of high-resolution histology TIFF sections
+(0.325 x 0.325 x 20 um)
+into a 10 x 10 x 10 um isotropic SimpleITK volume.
+
+The program never loads the original stack into RAM.
+Each image is downsampled individually before stacking.
+"""
+
+from pathlib import Path
+import numpy as np
+import tifffile
+import SimpleITK as sitk
+
+
+# ----------------------------------------------------------------------
+
+
+#PIXEL_SIZE_XY = 0.325      # microns
+#SECTION_THICKNESS = 20.0   # microns
+
+#TARGET_SPACING = 10.0      # isotropic
+
+
+# ----------------------------------------------------------------------
+
+def read_and_downsample(filename, PIXEL_SIZE_XY, TARGET_SPACING):
+    """
+    Read one TIFF and downsample to 10 um pixels.
+    """
+
+    img = tifffile.imread(filename)
+
+    itk = sitk.GetImageFromArray(img.astype(np.float32))
+    itk.SetSpacing((PIXEL_SIZE_XY, PIXEL_SIZE_XY))
+
+    old_size = np.array(itk.GetSize(), dtype=np.int64)
+    old_spacing = np.array(itk.GetSpacing())
+
+    new_spacing = np.array([TARGET_SPACING, TARGET_SPACING])
+
+    new_size = np.round(
+        old_size * old_spacing / new_spacing
+    ).astype(np.int64)
+
+    resampler = sitk.ResampleImageFilter()
+
+    resampler.SetInterpolator(sitk.sitkLinear)
+
+    resampler.SetOutputSpacing(tuple(new_spacing))
+
+    resampler.SetSize([int(new_size[0]), int(new_size[1])])
+
+    resampler.SetOutputOrigin(itk.GetOrigin())
+
+    resampler.SetOutputDirection(itk.GetDirection())
+
+    resampled = resampler.Execute(itk)
+
+    return sitk.GetArrayFromImage(resampled)
+
+
+
+# ----------------------------------------------------------------------
+
+def make_isotropic(img, TARGET_SPACING=10.0):
+
+    old_spacing = np.array(img.GetSpacing())
+
+    old_size = np.array(img.GetSize())
+
+    new_spacing = np.array(
+        [TARGET_SPACING, TARGET_SPACING, TARGET_SPACING]
+    )
+
+    new_size = np.round(
+        old_size * old_spacing / new_spacing
+    ).astype(np.int64)
+
+    print("Resampling volume...")
+
+    resampler = sitk.ResampleImageFilter()
+
+    resampler.SetInterpolator(sitk.sitkLinear)
+
+    resampler.SetOutputSpacing(tuple(new_spacing))
+
+    resampler.SetSize([int(v) for v in new_size])
+
+    resampler.SetOutputOrigin(img.GetOrigin())
+
+    resampler.SetOutputDirection(img.GetDirection())
+
+    return resampler.Execute(img)
+
 

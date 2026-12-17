@@ -67,7 +67,9 @@ def place_image(img, file: str, max_width, max_height, bgcolor):
             print(f'Could not place {file} with shape:{img.shape}, ndim={img.ndim} in {max_height}x{max_width}')
             print(f'Error: {e}')
             sys.exit()
-    elif (img.ndim == 3 and img.shape[2] == 3):  # Color (RGB) bgcolor is a tuple
+    elif (img.ndim == 3 and img.shape[2] == 3):  # Color (RGB) bgcolor is a 
+        if isinstance(bgcolor, int):
+            bgcolor = (bgcolor, bgcolor, bgcolor)
         r, g, b = (np.full((max_height, max_width), bg, dtype=dtype) for bg in bgcolor)
         try:
             r[startr:endr, startc:endc] = img[... , 0]
@@ -348,9 +350,10 @@ def  clean_and_rotate_image(file_key):
         r = cleaned[:,:,0]
         g = cleaned[:,:,1]
         b = cleaned[:,:,2]
-        r[r == 0] = bgcolor[0]
-        g[g == 0] = bgcolor[1]
-        b[b == 0] = bgcolor[2]
+        # bgcolor is just an int
+        r[r == 0] = bgcolor
+        g[g == 0] = bgcolor
+        b[b == 0] = bgcolor
         cleaned = cv2.merge((b,g,r)) # put them back in the correct order for cv2
 
     if (channel == 1 and not (cleaned.dtype == np.uint8 and cleaned.ndim == 3)):    
@@ -580,3 +583,18 @@ def compare_directories(dir1: str, dir2: str) -> None:
         print(f"Error {desc}")
         sys.exit()
 
+
+def merge_mask(image, mask):
+    """Merge image with mask [so user can edit]
+    stack 3 channels on single image (black background, image, then mask)
+
+    :param image: numpy array of the image
+    :param mask: numpy array of the mask
+    :return: merged numpy array
+    """
+
+    b = mask
+    g = image
+    r = np.zeros_like(image).astype(np.uint8)
+    merged = np.stack([r, g, b], axis=2)
+    return merged

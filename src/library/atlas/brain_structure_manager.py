@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+from typing import Tuple
 import numpy as np
 from collections import defaultdict
 import cv2
@@ -16,7 +17,8 @@ from sqlalchemy.exc import NoResultFound, MultipleResultsFound
 from taskqueue import LocalTaskQueue
 import igneous.task_creation as tc
 import SimpleITK as sitk
-import itk
+from skimage.filters import gaussian
+from scipy.ndimage import binary_fill_holes
 
 from sqlalchemy.exc import NoResultFound, MultipleResultsFound
 from tqdm import tqdm
@@ -27,13 +29,14 @@ from library.atlas.atlas_manager import AtlasToNeuroglancer
 from library.atlas.atlas_utilities import (
     adjust_volume,
     affine_transform_point,
+    average_volumes_with_fiducials,
+    BAD_KEYS,
     compute_affine_transformation,
-    fetch_coms,
-    get_evenly_spaced_vertices,
+    get_3d_bounding_box,
+    get_evenly_spaced_vertices_from_slice,
     get_min_max_mean,
-    get_physical_center,
+    get_origins,
     list_coms,
-    ORIGINAL_ATLAS,
     order_points_concave_hull,
     interpolate_points
 )
@@ -43,7 +46,7 @@ from library.image_manipulation.filelocation_manager import (
     data_path,
     FileLocationManager,
 )
-from library.utilities.atlas import mask_to_mesh, number_to_rgb, volume_to_polygon, save_mesh
+from library.utilities.atlas import volume_to_polygon, save_mesh
 from library.utilities.utilities_process import (
     M_UM_SCALE,
     SCALING_FACTOR,
@@ -56,15 +59,19 @@ from library.utilities.utilities_process import (
 from library.utilities.utilities_contour import get_contours_from_annotations
 
 
+
+
 class BrainStructureManager:
 
     def __init__(self, animal, um=10, affine=False, scaling_factor=SCALING_FACTOR, debug=False):
 
         self.animal = animal
+        self.annotation_id = 0
         self.fixed_brain = None
         self.sqlController = SqlController(animal)
         self.fileLocationManager = FileLocationManager(self.animal)
         self.data_path = os.path.join(data_path, "atlas_data")
+        self.registration_data = os.path.join(data_path, "brains_info", "registration")
         self.structure_path = os.path.join(data_path, "pipeline_data", "structures")
 
         self.com_path = os.path.join(self.data_path, self.animal, "com") 
@@ -163,48 +170,44 @@ class BrainStructureManager:
             brainMerger.origins_to_merge[structure].append(origin)
             brainMerger.volumes_to_merge[structure].append(volume)
 
-    def get_label_ids(self, structure) -> list:
-        label = self.sqlController.get_annotation_label(structure)
-        if label is not None:
-            label_ids = [label.id]
-        else:
-            print(f"Could not find {structure} label in database")
-            label_ids = [0]
-
-        return label_ids
 
     def create_brains_origin_volume_from_polygons(self, brainMerger, animal, structure, transform=None, debug=False):
 
         label_ids = self.get_label_ids(structure)
         annotator_id = 1 # hard coded to Edward
 
+        query = self.sqlController.session.query(AnnotationSession)
+
         try:
             annotation_sessions = (
-                self.sqlController.session.query(AnnotationSession)
-                .filter(AnnotationSession.active == True)
+                query.filter(AnnotationSession.active == True)
                 .filter(AnnotationSession.FK_user_id == annotator_id)
                 .filter(AnnotationSession.FK_prep_id == animal)
                 .filter(AnnotationSession.labels.any(AnnotationLabel.id.in_(label_ids)))
                 .all()
             )
-        except Exception as e:
-            print(f"Error occurred while fetching annotation session for {animal}: {structure}")
-            print(e)
-            return
+        except NoResultFound:
+            print(f'Could not find annotation sessions for {animal} {structure}')
+            annotation_sessions = None
 
         if annotation_sessions is None:
             print(f'Did not find any data for {animal} {structure}')
             return
+        
+        print(f'Found {len(annotation_sessions)} annotation sessions for {animal} {structure}')
 
         for annotation_session in annotation_sessions:
+
+            print(f'Fetching polygons for annotation session ID={annotation_session.id} for {animal} {structure}')
 
             polygons = self.sqlController.get_annotation_volume(annotation_session.id, self.um)
             if len(polygons) == 0:
                 print(f'Found data for {animal} {structure}, but the data is empty')
                 continue
+            print(f'Processing annotation session ID={annotation_session.id} for {animal} {structure} with {len(polygons)} polygons')
 
+            origin, volume = self.create_volume_for_one_structure_from_polygons(polygons)
 
-            origin, volume = self.create_volume_for_one_structure_from_polygons(polygons, transform)
             # we want to keep the origin in micrometers, so we multiply by the allen um
             #####origin = origin * self.um
 
@@ -215,16 +218,20 @@ class BrainStructureManager:
             volume = np.swapaxes(volume, 0, 2)
             com = (np.array( center_of_mass(volume) ))  + origin
             if debug:
-                print(f'ID={annotation_session.id} animal={animal} {structure} origin={np.round(origin)} com={np.round(com)} polygon len {len(polygons)}')
+                print(f'ID={annotation_session.id} animal={animal} {structure=} origin={np.round(origin)} com={np.round(com)} polygon len {len(polygons)}')
             else:
                 brainMerger.coms_to_merge[structure].append(com)
                 brainMerger.origins_to_merge[structure].append(origin)
                 brainMerger.volumes_to_merge[structure].append(volume)
 
-                structure_path = os.path.join(self.data_path, animal, "structure2allen")
-                os.makedirs(structure_path, exist_ok=True)
-                np.save(os.path.join(structure_path, f"{structure}.npy"), volume)
-
+                animal = 'AtlasV8'
+                registered_structure_path = os.path.join(self.data_path, animal, "registered_structure")
+                os.makedirs(registered_structure_path, exist_ok=True)
+                np.save(os.path.join(registered_structure_path, f"{structure}.npy"), volume)
+                registered_origin_path = os.path.join(self.data_path, animal, "registered_origin")
+                os.makedirs(registered_origin_path, exist_ok=True)
+                np.savetxt(os.path.join(registered_origin_path, f"{structure}.txt"), origin)
+                print(f'Saved registered volume and origin for {animal} {structure} to {registered_structure_path}')
 
     def save_brain_origins_and_volumes_and_meshes(self):
         """Saves everything to disk, no calculations, only saving!"""
@@ -356,9 +363,8 @@ class BrainStructureManager:
         fixed_name = 'Allen'
         moving_all = list_coms(moving_name, scaling_factor=self.um)
         fixed_all = list_coms(fixed_name, scaling_factor=self.um)
-        bad_keys = ('RtTg', 'AP')
         common_keys = list(moving_all.keys() & fixed_all.keys())
-        good_keys = set(common_keys) - set(bad_keys)
+        good_keys = set(common_keys) - set(BAD_KEYS)
         moving_src = np.array([moving_all[s] for s in good_keys])
         fixed_src = np.array([fixed_all[s] for s in good_keys])
         return compute_affine_transformation(moving_src, fixed_src)
@@ -381,7 +387,9 @@ class BrainStructureManager:
             print(f'The number of origins: {len(origins)} does not match the number of volumes: {len(volumes)}')
             sys.exit()
 
-        print(f"Working with {len(volumes)} coms/volumes from {origin_path}")
+        print(f"Working with {len(volumes)} from: ")
+        print(f"\tvolumes from {volume_path}")
+        print(f"\torigins from {origin_path}")
         ids = {}
 
         for origin_file, volume_file in zip(origins, volumes):
@@ -401,9 +409,9 @@ class BrainStructureManager:
             #volume = sitk.ReadImage(os.path.join(volume_path, volume_file))
             volume = volume.astype(np.uint32)
             #volume = adjust_volume(volume, allen_id)
-            volume[(volume == 255)] = allen_id
+            volume[(volume > 0)] = allen_id
+            volume = np.swapaxes(volume, 0, 2)  # put into x,y,z order
 
-            # Using the origin makes the structures appear a bit too far up
             x_start = int(round(origin[0]))
             y_start = int(round(origin[1]))
             z_start = int(round(origin[2]))
@@ -415,7 +423,7 @@ class BrainStructureManager:
             if self.debug:
                 print(f"{structure} origin={np.round(origin)}", end = " ")
                 nids, ncounts = np.unique(volume, return_counts=True)
-                print(f"x={x_start}:{x_end} y={y_start}:{y_end} z={z_start}:{z_end} ids={nids}, counts={ncounts} allen IDs={allen_id} dtype={volume.dtype}")
+                print(f"x={x_start}:{x_end} y={y_start}:{y_end} z={z_start}:{z_end} ids={nids}, counts={ncounts} allen ID={allen_id} dtype={volume.dtype}")
                 if x_end > atlas_volume.shape[0]:
                     print(f"\tWarning: End x {x_end} is larger than atlas volume shape {atlas_volume.shape[0]}")
                 if y_end > atlas_volume.shape[1]:
@@ -592,31 +600,28 @@ class BrainStructureManager:
         structures = list(aligned_dict.keys())
         desc = f"Create {animal} coms/meshes/origins/volumes"
         for structure in tqdm(structures, desc=desc, disable=debug):
-            polygons = aligned_dict[structure]
+            un_scaled_polygons = aligned_dict[structure]
+            polygons = self.convert_polygons_allen_space(un_scaled_polygons, xy_resolution, zresolution)
             # volume is in z,y,x order, origin is in x,y,z order
             origin0, volume0 = self.create_volume_for_one_structure(polygons)
             com0 = center_of_mass(np.swapaxes(volume0, 0, 2)) + origin0 # com is in 0452*scaling_factor for x and y and 20 for z
 
             # Now convert com and origin to micrometers in xyz
-            scale0 = np.array([xy_resolution*SCALING_FACTOR, xy_resolution*SCALING_FACTOR, zresolution])
+            #####TODO scale0 = np.array([xy_resolution*SCALING_FACTOR, xy_resolution*SCALING_FACTOR, zresolution])
+            ##### TODO
+            scale0 = np.array([10.0, 10.0, 10.0])
             com_um = com0 * scale0 # COM in um
             origin_um = origin0 * scale0 # origin in um
-
+            # nii
+            volume_nii = sitk.GetImageFromArray(volume0) # note: GetImageFromArray assumes arr is z,y,x
+            volume_nii.SetSpacing(scale0)
+            volume_nii.SetOrigin(origin_um)
+            volume_nii.SetDirection(np.eye(3).flatten().tolist())
             # we want the volume and origin scaled to 10um, so adjust the above scale
             scale_allen = scale0 / self.um
             origin_allen = origin_um / self.um
             volume = np.swapaxes(volume0, 0, 2) # put into x,y,z order
             volume_allen = zoom(volume, scale_allen)
-
-            # create an sitk volume
-            scale_nii = (zresolution/self.um, xy_resolution*SCALING_FACTOR/self.um, xy_resolution*SCALING_FACTOR/self.um)
-            volume_nii = zoom(volume0, scale_nii)            
-            volume_nii = sitk.GetImageFromArray(volume_nii) # note: GetImageFromArray assumes arr is z,y,x
-            volume_nii.SetSpacing((1.0, 1.0, 1.0))
-            volume_nii.SetOrigin(origin_allen)
-            volume_nii.SetDirection(np.eye(3).flatten().tolist())
-
-
 
             if debug:
                 if structure == 'SC':
@@ -626,9 +631,19 @@ class BrainStructureManager:
             else:
                 brainMerger.coms[structure] = com_um
                 brainMerger.niis[structure] = volume_nii
-                brainMerger.origins[structure] = origin_allen
+                brainMerger.origins[structure] = origin_um ##### TODO Check
                 brainMerger.volumes[structure] = volume_allen
 
+
+    
+    def convert_polygons_allen_space(self, un_scaled_polygons, xy_resolution, zresolution):
+        polygons = {}
+        for section, points in un_scaled_polygons.items():
+            section = int(section) * (zresolution) / self.um  # to allen space
+            points = np.array(points)
+            scaled_points = points * xy_resolution * SCALING_FACTOR / self.um  # to allen space
+            polygons[section] = scaled_points.tolist()
+        return polygons
 
     @staticmethod
     def save_volume_origin(animal, structure, volume, xyz_offsets):
@@ -929,10 +944,9 @@ class BrainStructureManager:
 
         atlas_all = list_coms(self.animal)
         allen_all = list_coms("Allen")
-        bad_keys = ("RtTg", "AP")
 
         common_keys = sorted(list(atlas_all.keys() & allen_all.keys()))
-        good_keys = set(common_keys) - set(bad_keys)
+        good_keys = set(common_keys) - set(BAD_KEYS)
 
         atlas_src = np.array([atlas_all[s] for s in good_keys])
         allen_src = np.array([allen_all[s] for s in good_keys])
@@ -1023,89 +1037,7 @@ class BrainStructureManager:
 
 
     @staticmethod
-    def create_volume_for_one_structure_from_polygonsXXX(polygons, transform):
-        """Creates a volume from a dictionary of polygons
-        The polygons are in the form of {section: [x,y]}
-        """
-        coords = list(polygons.values())
-        min_vals, max_vals, mean_vals = get_min_max_mean(coords)
-        if min_vals is None:
-            return None, None
-        min_x = min_vals[0]
-        min_y = min_vals[1]
-        min_z = int(min(polygons.keys()))
-        max_z = int(max(polygons.keys()))  
-        xlength = 7266
-        ylength = 1266
-        zlength = 892
-        slice_size = (int(round(ylength)), int(round(xlength)))
-        #print(f'slice size={slice_size} {min_x=} {min_y=} {max_x=} {max_y=} {mean_vals=} {min_z=} {max_z=}')
-        volume = np.zeros((zlength, *slice_size), dtype=np.uint8)
-        print(f'volume dtype={volume.dtype}, shape={volume.shape}')
-        # You need to subtract the min_x and min_y from the points as the volume is only as big as the range of x and y
-        points_dict = {}
-        for i, idx in enumerate(range(min_z, max_z)):
-            if idx in polygons:
-                points = polygons[idx]
-                points = np.array(points)
-                points = order_points_concave_hull(points, alpha=0.5)
-                points = interpolate_points(points, 250)
-                points = np.array(points).astype(np.int32)
-                points_dict[i] = points
-            else:
-                try:
-                    points = points_dict[i]
-                except KeyError:
-                    continue
-        
-            cv2.fillPoly(volume[idx, : , :], pts=[points], color=255)
-
-        ##### Transform volume with sitk, no translation
-        origin = np.array([min_x, min_y, min_z]).astype(np.float64)
-        reg_path = '/net/birdstore/Active_Atlas_Data/data_root/brains_info/registration/'
-        fixedpath = os.path.join(reg_path, 'Allen', 'Allen_10um_sagittal_padded.tif')
-        print('Getting volume into sitk array')
-        ref_img = sitk.ReadImage(fixedpath)
-        subvolume = sitk.GetImageFromArray(volume.astype(np.uint8))
-        print('Got volume into sitk array')
-        #R = transform.GetParameters()[0:9]
-        #print('R', R)
-        #scale = np.linalg.norm(np.array(R).reshape(3, 3), axis=0)
-        #translation = transform.GetParameters()[9:]
-        #print('scale', scale, type(scale))
-        #print('translation', translation )
-        #print('origin', origin)
-        #affine_transform = sitk.AffineTransform(3) 
-        #R = [0.8850562764709712, -0.02398604364042069, -0.015471994415640193, 0.0450165174332337, 0.7883304146542273, 0.010483239730345326, 0,0,1]
-        #affine_transform.SetMatrix(R)
-        #affine_transform.SetTranslation(translation)
-        #print('subvolume getsize', subvolume.GetSize())
-        #ref_img = sitk.Image(subvolume.GetSize(), subvolume.GetPixelIDValue())
-        #ref_img.SetSpacing(subvolume.GetSpacing())
-        #ref_img.SetDirection(subvolume.GetDirection())
-        # Compute physical origin for subvolume
-        #idx = (0, 100, 0)
-        #img_origin = subvolume.TransformIndexToPhysicalPoint(idx)
-        #ref_img.SetOrigin(subvolume.GetOrigin()) 
- 
-
-        resampled_subvolume = sitk.Resample(
-            subvolume,
-            ref_img,                   # target space
-            transform,            # affine transform
-            sitk.sitkLinear,             # interpolator
-            0.0,                         # default pixel value
-            subvolume.GetPixelID()       # preserve pixel type
-        )        
-        outpath = os.path.join(reg_path, 'test_sc.tif')
-        sitk.WriteImage(resampled_subvolume, outpath)
-        exit(1)
-        # get moving volume
-        # get polygon data, get start index for sitk as the min values and the sub_size for sitk as the dimensions
-        return origin, subvolume
-
-    @staticmethod
-    def create_volume_for_one_structure_from_polygons(polygons, transform=None):
+    def create_volume_for_one_structure_from_polygons(polygons):
         """Creates a volume from a dictionary of polygons
         The polygons are in the form of {section: [x,y]}
         """
@@ -1122,7 +1054,7 @@ class BrainStructureManager:
         xlength = max_x - min_x
         ylength = max_y - min_y
         slice_size = (int(round(ylength)), int(round(xlength)))
-        #print(f'slice size={slice_size} {min_x=} {min_y=} {max_x=} {max_y=} {mean_vals=} {min_z=} {max_z=}')
+        print(f'min x={np.round(min_x)} min y={np.round(min_y)} max x={np.round(max_x)} max y={np.round(max_y)} slice size={slice_size} mean={np.round(mean_vals)}')
         # You need to subtract the min_x and min_y from the points as the volume is only as big as the range of x and y
         slices = []
         points_dict = {}
@@ -1140,44 +1072,13 @@ class BrainStructureManager:
                     points = points_dict[i]
                 except KeyError:
                     pass
-        
+            cv2.polylines(volume_slice, pts=[points], isClosed=True, color=255, thickness=2)
             cv2.fillPoly(volume_slice, pts=[points], color=255)
             slices.append(volume_slice)
         if len(slices) == 0:
             return None, None
         volume = np.stack(slices, axis=0).astype(np.uint8)  # Keep this at uint8!
-        ##### Transform volume with sitk, no translation
         origin = np.array([min_x, min_y, min_z]).astype(np.float32)
-        if transform is not None:
-            R = np.array(transform.GetParameters()[0:9]).reshape(3, 3)
-            #print('R', R)
-            scale = np.linalg.norm(R, axis=0)
-            #print('scale', scale)
-            affine_transform = sitk.AffineTransform(3)
-            affine_transform.SetMatrix(R.ravel())
-            #translation = transform.GetInverse().GetParameters()[9:]
-            translation = transform.GetParameters()[9:]
-            volume = sitk.GetImageFromArray(volume.astype(np.float32))
-            #old_size = volume.GetSize()
-            #new_size = (int(old_size[0] * scale[0]), int(old_size[1] * scale[1]), int(old_size[2] * scale[2]))
-            #ref_img = sitk.Image(new_size, sitk.sitkFloat32)
-            center = get_physical_center(volume)
-            offset = translation - R @ center + center
-            #print(f'offset: {offset}')
-            affine_transform.SetTranslation(offset)
-            resampled_subvolume = sitk.Resample(
-                volume,
-                volume,                   # target space
-                affine_transform,            # affine transform
-                sitk.sitkLinear,             # interpolator
-                0.0,                         # default pixel value
-                volume.GetPixelID()       # preserve pixel type
-            )
-            volume = sitk.GetArrayFromImage(resampled_subvolume)
-            #origin = origin + translation
-
-        # get moving volume
-        # get polygon data, get start index for sitk as the min values and the sub_size for sitk as the dimensions
         return origin, volume
 
 
@@ -1198,67 +1099,42 @@ class BrainStructureManager:
 
     def transform_origins_volumes_to_allen(self):
         # check dirs first
-        #self.rm_existing_dir(self.registered_origin_path)
         self.rm_existing_dir(self.registered_volume_path)
 
-        self.check_for_existing_dir(self.registered_origin_path)
         self.check_for_existing_dir(self.nii_path)
-        print(f'Using origins from {self.registered_origin_path}')
-
         
-        origins = sorted([f for f in os.listdir(self.registered_origin_path)])
         volumes = sorted([f for f in os.listdir(self.nii_path)])
-        print('Creating affine transform from origins in the database/disk')
+        print(f'Creating from {len(volumes)} affine transformed volumes from {self.nii_path}')
         threeD_transform = self.create_affine_transformation()
-        affine_transform = self.convert_transformation(threeD_transform)
-        volume = sitk.ReadImage(os.path.join(self.nii_path, 'SC.nii'))
-        print(f'volume size: {volume.GetSize()}, spacing: {volume.GetSpacing()}, origin: {volume.GetOrigin()}')
-        image = itk.imread(os.path.join(self.nii_path, 'SC.nii'))
-        moments = itk.ImageMomentsCalculator.New(image)
-        moments.Compute()
-        center_of_gravity = moments.GetCenterOfGravity()
-        x,y,z = center_of_gravity
-        print(f'Center of gravity (sitk): {(x,y,z)}')
-        print(f'Center of gravity (transformed sitk): {affine_transform.TransformPoint((x,y,z))}')
-        return
-        
+        affine_transform = self.convert_transformation(threeD_transform)        
 
         notranslation_affine_transform = sitk.AffineTransform(3)
         notranslation_affine_transform.SetMatrix(affine_transform.GetMatrix())
         notranslation_affine_transform.SetTranslation((0.0, 0.0, 0.0))
 
-        for com_file, origin_file, volume_file in tqdm(zip(coms, origins, volumes), total=len(volumes), desc='Registering structures', disable=self.debug):
-            if Path(origin_file).stem != Path(volume_file).stem:
-                print(f"{Path(origin_file).stem} and {Path(volume_file).stem} do not match")
-                sys.exit()
-            structure = Path(origin_file).stem
+        for volume_file in tqdm(volumes, total=len(volumes), desc='Registering structures', disable=self.debug):
+            structure = Path(volume_file).stem
             if self.debug:
                 if structure != 'SC':
                     continue
             allen_id = self.get_allen_id(structure)
-            com = np.loadtxt(os.path.join(self.com_path, com_file)) / self.um
-            origin = np.loadtxt(os.path.join(self.origin_path, origin_file))
-            #volume = np.load(os.path.join(self.volume_path, volume_file))
             volume = sitk.ReadImage(os.path.join(self.nii_path, volume_file))
-            volume_np = sitk.GetArrayFromImage(volume)
-            #com = center_of_mass(volume_np) + origin
-            print(f'volume size: {volume.GetSize()}, spacing: {volume.GetSpacing()}, origin: {volume.GetOrigin()}')
-            print(f'volume_np shape: {volume_np.shape}, dtype: {volume_np.dtype}')
+            volume.SetOrigin((0.0, 0.0, 0.0))
             output_size, output_origin, orig_spacing = self.create_fixed_output(volume, notranslation_affine_transform)
             #mask_sitk.SetOrigin(origin) # very important when placing inside fixed_image space
             # Apply affine transform
-            #mask_sitk = sitk.ConstantPad(mask_sitk, [40,40,200], [40,40,40], 0)
-            """
-            registered_mask = sitk.Resample(
-                mask_sitk,
-                mask_sitk,
-                identify_transform,
+            first_size = volume.GetSize()
+            volume = sitk.ConstantPad(volume, [0,50,50], [0,50,50], 0)
+            registered_volume = sitk.Resample(
+                volume,
+                volume,
+                notranslation_affine_transform,
                 sitk.sitkNearestNeighbor,   # Important for binary masks!
                 0.0,
                 sitk.sitkUInt32
             )
+            
             """
-
             # Resample the mask with the new, larger grid
             registered_volume = sitk.Resample(
                 volume,
@@ -1270,33 +1146,23 @@ class BrainStructureManager:
                 volume.GetDirection(),
                 0.0 # Default pixel value is 0
             )
+            """
 
-            new_com = affine_transform.TransformPoint(com)
-            new_origin = affine_transform.TransformPoint(origin)
-            registered_volume = sitk.GetArrayFromImage(registered_volume)
-            registered_volume = registered_volume.astype(np.uint32)
-            registered_volume[registered_volume > 0] = allen_id
-            ids = np.unique(registered_volume, return_counts=False)
+            registered_volume_np = sitk.GetArrayFromImage(registered_volume)
+            registered_volume_np = registered_volume_np.astype(np.uint32)
+            registered_volume_np[registered_volume_np > 0] = allen_id
+            registered_volume_np = np.swapaxes(registered_volume_np, 0, 2)  # z,y,x to x,y,z
 
             if self.debug:
-                print(f'\tRegistered mask shape: {registered_volume.shape}, dtype: {registered_volume.dtype}')
-                ids, counts = np.unique(registered_volume, return_counts=True)
-                print(f'\toriginal origin: {origin} new origin: {new_origin}')
-                print(f'\tunique IDs in registered mask: {ids}')
-                print(f'\tcounts {counts}')
-                print(f'\toriginal COM: {com}')
-                print(f'\tnew COM: {new_com}')
+                print(f'Registered volume shape: {registered_volume_np.shape}, dtype: {registered_volume_np.dtype} size : {registered_volume.GetSize()}')
+                #print(f'\toutput size: {output_size}, origin: {output_origin}, spacing: {orig_spacing}')
+                print(f'\tregistered origin: {registered_volume.GetOrigin()}')
+                print(f'\tfirst size: {first_size}, padded size: {volume.GetSize()} registered size: {registered_volume.GetSize()}')
             else:
                 # save to registered paths
-                registered_com_pathfile = os.path.join(self.registered_com_path, f'{structure}.txt')
-                registered_origin_pathfile = os.path.join(self.registered_origin_path, f'{structure}.txt')
                 registered_volume_pathfile = os.path.join(self.registered_volume_path, f'{structure}.npy')
-                np.savetxt(registered_origin_pathfile, new_origin)
-                np.save(registered_volume_pathfile, registered_volume)
+                np.save(registered_volume_pathfile, registered_volume_np)
 
-                mesh_filepath = os.path.join(self.registered_mesh_path, f'{structure}.ply')
-                color = number_to_rgb(allen_id)
-                mask_to_mesh(registered_volume, new_origin, mesh_filepath, color=color)
 
     
     def resample_mask_to_fixed(self, mask_image, transform):
@@ -1332,72 +1198,81 @@ class BrainStructureManager:
         #resampled = sitk.BinaryThreshold(resampled, lowerThreshold=1, upperThreshold=255, insideValue=255, outsideValue=0)
         return resampled                
 
+
+ 
+    def create_registered_structure(self, structure, mask, transform) -> Tuple[sitk.Image, np.ndarray]:
+        if isinstance(mask, np.ndarray):
+            mask = sitk.GetImageFromArray(mask.astype(np.uint8))
+        mask = sitk.Cast(mask, sitk.sitkUInt8)
+        registered_origin_path = os.path.join(self.data_path, 'AtlasV8', 'registered_origin', f'{structure}.txt')
+        registered_volume_path = os.path.join(self.data_path, 'AtlasV8', 'registered_structure', f'{structure}.npy')
+        reg_path = "/net/birdstore/Active_Atlas_Data/data_root/brains_info/registration"
+        fixed_path = os.path.join(reg_path, 'Allen', f'Allen_{self.um}x{self.um}x{self.um}um_sagittal.nii')
+        if not os.path.exists(fixed_path):
+            print(f'Fixed image {fixed_path} does not exist')
+            sys.exit()
+
+        fixed = sitk.ReadImage(fixed_path)
+
+        if self.debug:
+            print(f'Structure: {structure}')
+            print(f'\tmask size {mask.GetSize()}')
+            print(f'\tmask origin in microns {mask.GetOrigin()}')
+            print(f'\tmask spacing {mask.GetSpacing()}')
+        resampled = sitk.Resample(
+            mask,
+            fixed,
+            transform,
+            sitk.sitkNearestNeighbor, # Use NearestNeighbor for binary masks
+            0.0, # Default pixel value is 0
+            sitk.sitkUInt8
+        )
+        pixelID = resampled.GetPixelID()
+        
+        # Combine registered subvolume into the global volume
+
+        #gaussian = sitk.SmoothingRecursiveGaussianImageFilter()
+        #gaussian.SetSigma(2.0)
+        #resampled = gaussian.Execute(resampled)
+        #caster = sitk.CastImageFilter()
+        #caster.SetOutputPixelType(pixelID)
+        #resampled = caster.Execute(resampled)            
+        resampled_np = sitk.GetArrayFromImage(resampled)
+        resampled_np = binary_fill_holes(resampled_np).astype(np.uint8)
+        z_min, z_max, y_min, y_max, x_min, x_max = get_3d_bounding_box(resampled_np)
+        resampled_np = resampled_np[z_min:z_max, y_min:y_max, x_min:x_max]
+        if self.debug:
+            print(f'\tResampled numpy shape: {resampled_np.shape}, dtype: {resampled_np.dtype}')
+            ids, counts = np.unique(resampled_np, return_counts=True)
+            print(f'\tUnique ids {ids} counts {counts}')
+            print(f'\tnew origin: {x_min=}, {y_min=}, {z_min=}')
+            print(f'\tnew max: {x_max=}, {y_max=}, {z_max=}')
+        else:
+            new_origin = np.array([x_min, y_min, z_min]).astype(np.float32)
+            np.savetxt(registered_origin_path, new_origin)
+            np.save(registered_volume_path, resampled_np)
+        
     def atlas2allen(self):
 
         self.check_for_existing_dir(self.origin_path)
         self.check_for_existing_dir(self.nii_path)
-        self.check_for_existing_dir(self.com_path)
-        print('Creating affine transform from coms in the database/disk')
-        threeD_transform = self.create_affine_transformation()
-        affine_transform = self.convert_transformation(threeD_transform)
 
-        pixel_type = sitk.sitkUInt8
-        allen_size = (self.allen_x_length, self.allen_y_length, self.allen_z_length)
-        fixed_image = sitk.Image(allen_size, pixel_type)
-        fixed_image.SetSpacing((1.0, 1.0, 1.0))
-        fixed_image.SetOrigin((0.0, 0.0, 0.0))
-        fixed_image.SetDirection(np.eye(3).ravel().tolist())
-        print(f'Fixed image size: {fixed_image.GetSize()}')
-        registered_full = np.zeros(allen_size[::-1], dtype=np.uint32)
-        
+        print('Creating affine transform from coms in the database/disk between AtlasV8 -> Allen')
+        affine_transform = self.create_landmark_transform(show_rmse=self.debug)
+
+        if self.debug:
+            return
+
+
         niis = sorted([f for f in os.listdir(self.nii_path)])
         for nii_file in tqdm(niis, desc='Registering structures', disable=self.debug):
             structure = Path(nii_file).stem
-            if self.debug:
-                if structure not in ['SC']:
-                    continue
 
-            moving_image = sitk.ReadImage(os.path.join(self.nii_path, nii_file))
+            #if structure not in ['IC', '7n_L', '7n_R']:
+            #    continue
 
-            resampled = sitk.Resample(
-                moving_image,
-                fixed_image,
-                affine_transform.GetInverse(),
-                sitk.sitkNearestNeighbor,   # Important for binary masks!
-                0.0,
-                sitk.sitkUInt16
-            )
-
-            allen_id = self.get_allen_id(structure)
-
-            resampled_np = sitk.GetArrayFromImage(resampled)
-            resampled_np[resampled_np > 0] = allen_id
-            if self.debug:
-                moving_np = sitk.GetArrayFromImage(moving_image)
-                print(f'moving image size: {moving_image.GetSize()} moving np shape: {moving_np.shape}')
-                origin = moving_image.GetOrigin()
-                com = center_of_mass(np.swapaxes(moving_np, 0, 2))
-                com_origin = np.array(origin) + np.array(com)
-
-                print(f'Structure: {structure}')
-                print(f'\tmoving origin: {moving_image.GetOrigin()} spacing: {moving_image.GetSpacing()} size: {moving_image.GetSize()}')
-                print(f'\tfixed origin: {fixed_image.GetOrigin()} spacing: {fixed_image.GetSpacing()} size: {fixed_image.GetSize()}')
-                print(f'\tresampled origin: {resampled.GetOrigin()} spacing: {resampled.GetSpacing()} size: {resampled.GetSize()}')
-                print(f'\tallen id: {allen_id}')
-                print(f'\tunique IDs in registered mask: {np.unique(resampled_np)} shape: {resampled_np.shape} dtype: {resampled_np.dtype}')
-                print(f'\tcenter of mass: {com} origin: {origin} com+origin: {com_origin} transformed com: {affine_transform.TransformPoint(com_origin)}')
-                registered_full = np.maximum(registered_full, resampled_np)
-                del resampled_np
-
-        output_overlay_path = "/net/birdstore/Active_Atlas_Data/data_root/brains_info/registration/overlay_test.tif"
-        #overlay = sitk.LabelOverlay(sitk.Cast(fixed_image, pixel_type), fixed_image)
-        #overlay = sitk.LabelOverlay(fixed_image, fixed_image)
-        #sitk.WriteImage(overlay, output_overlay_path)
-        write_image(output_overlay_path, registered_full)
-        print(f"Saved overlay image to {output_overlay_path}")
-            
-
-    
+            mask = sitk.ReadImage(os.path.join(self.nii_path, nii_file))
+            self.create_registered_structure(structure, mask, affine_transform)
 
     @staticmethod
     def create_fixed_output(mask_image, transform):
@@ -1434,20 +1309,117 @@ class BrainStructureManager:
     def create_affine_transformation(self):
         """Creates a 3D affine transformation from the COMs in the database or from coms on disk
         the fixed brain is usually Allen
+        fixed = target = reference = destination
+        moving = source 
         """
 
-        moving_all = fetch_coms(self.animal, scaling_factor=self.um)
-        fixed_all = fetch_coms('Allen', scaling_factor=self.um)
+        moving_all = get_origins(self.animal, scale=1)
+        fixed_all = get_origins('Allen', scale=1)
 
-        bad_keys = ('RtTg', 'AP')
 
         common_keys = list(moving_all.keys() & fixed_all.keys())
-        good_keys = set(common_keys) - set(bad_keys)
-        moving_src = np.array([moving_all[s] for s in good_keys])
-        fixed_src = np.array([fixed_all[s] for s in good_keys])
+        good_keys = set(common_keys) - set(BAD_KEYS)
+        src_pts = np.array([moving_all[s] for s in good_keys])
+        dst_pts = np.array([fixed_all[s] for s in good_keys])
 
-        threeD_transform = compute_affine_transformation(moving_src, fixed_src)
-        return threeD_transform
+        N = src_pts.shape[0]
+
+        # Build homogeneous design matrix: [x y z 1]
+        X = np.hstack([src_pts, np.ones((N, 1))])        # Nx4
+        Y = dst_pts                                       # Nx3
+
+        # Solve X * A = Y  → A is 4×3 matrix
+        A, *_ = np.linalg.lstsq(X, Y, rcond=None)
+
+        # Convert to 4×4 transform
+        transformation_matrix = np.eye(4)
+        transformation_matrix[:3, :4] = A.T
+
+        # Apply transform to src
+        src_h = np.hstack([src_pts, np.ones((N, 1))])    # Nx4
+        dst_pred = (transformation_matrix @ src_h.T).T[:, :3]
+
+        # Compute RMS error
+        rmse = np.sqrt(np.mean(np.sum((dst_pts - dst_pred)**2, axis=1)))
+
+        return transformation_matrix
+
+
+    def create_landmark_transform(self, show_rmse=False):
+        # Landmarks are 3 corners of the squares.
+        # 3 (X, Y) pairs are flattened into 1-d lists.
+        fixed_all = get_origins('Allen', scale=10)
+        moving_all = get_origins('AtlasV8', scale=10)
+
+        common_keys = list(moving_all.keys() & fixed_all.keys())
+        good_keys = set(common_keys) - set(BAD_KEYS)
+        moving_tuples = [moving_all[s] for s in good_keys]
+        fixed_tuples = [fixed_all[s] for s in good_keys]
+
+        moving_landmarks = [item for sublist in moving_tuples for item in sublist]
+        fixed_landmarks = [item for sublist in fixed_tuples for item in sublist]
+
+        # Set up the LandmarkBasedTransformInitializerFilter.
+        landmark_initializer = sitk.LandmarkBasedTransformInitializerFilter()
+
+        landmark_initializer.SetFixedLandmarks(fixed_landmarks)
+        landmark_initializer.SetMovingLandmarks(moving_landmarks)
+
+        transform = sitk.AffineTransform(3)
+
+        # Compute the transform.
+        affine_transform = landmark_initializer.Execute(transform)
+        if show_rmse:
+            rmse = self.calculate_rmse(fixed_landmarks, moving_landmarks, affine_transform)
+            print(f'Landmark-based affine transform RMSE: {rmse:.2f} um over {len(good_keys)} landmarks')
+
+        return affine_transform
+
+    @staticmethod
+    def calculate_rmse(fixed_landmarks, moving_landmarks, transform):
+        """
+        Calculates the Root Mean Square Error (RMSE) between fixed landmarks
+        and transformed moving landmarks.
+
+        Args:
+            fixed_landmarks (list/array): List of coordinates for fixed points.
+            moving_landmarks (list/array): List of coordinates for moving points.
+            transform (sitk.Transform): The resulting transform from registration.
+
+        Returns:
+            float: The RMSE value.
+        """
+        # Convert flattened landmark lists to N x Dim arrays for easier processing
+        dim = transform.GetDimension()
+        fixed_points = np.array(fixed_landmarks).reshape(-1, dim)
+        moving_points = np.array(moving_landmarks).reshape(-1, dim)
+        
+        # Apply the transform to the moving points
+        transformed_moving_points = []
+        for point in moving_points:
+            # Use the transform's TransformPoint method
+            transformed_point = transform.TransformPoint(point)
+            transformed_moving_points.append(transformed_point)
+        transformed_moving_points = np.array(transformed_moving_points)
+        
+        # Calculate the squared Euclidean distances for each point pair
+        # differences = transformed_moving_points - fixed_points
+        # differences_squared = differences ** 2
+        # mean_of_differences_squared = differences_squared.mean()
+        # rmse_val = np.sqrt(mean_of_differences_squared)
+        
+        # More efficient calculation using numpy:
+        # np.linalg.norm calculates the Euclidean distance (L2 norm) for each pair along the last axis (coordinates)
+        #distances = np.linalg.norm(transformed_moving_points - fixed_points, axis=1)
+        
+        # Calculate RMSE: sqrt(mean(distances^2))
+        # It's actually sqrt(mean of sum of squares of differences)
+        # The snippet 1.4.3 is calculating mean of error instead of mean of error^2
+        # The correct formula is:
+        #rmse_val = np.sqrt(np.mean(distances**2)) # Or just 
+        rmse = np.sqrt(np.mean((transformed_moving_points - fixed_points)**2))
+        
+        return rmse
 
 
     def convert_transformation(self, transformation):
@@ -1461,7 +1433,12 @@ class BrainStructureManager:
             affine_transformation.SetMatrix(matrix)
             affine_transformation.SetTranslation(translation)
         else:
-            raise ValueError("Transformation must be a numpy ndarray.")
+            affine_transformation = np.eye(4)
+            parameters = transformation.GetParameters()
+            matrix = parameters[0:9]
+            affine_transformation[0:3, 0:3] = np.array(matrix).reshape(3,3)
+            affine_transformation[0:3, 3] = np.array(parameters[9:12])
+
 
         return affine_transformation
 
@@ -1541,7 +1518,7 @@ class BrainStructureManager:
         for z_index, (section, points) in enumerate(sorted(polygons.items())):
             section = int(section)
             if get_even:
-                points = get_evenly_spaced_vertices(points)
+                points = get_evenly_spaced_vertices_from_slice(points)
             vertices = np.array(points)
 
             if len(vertices) == 0:
@@ -1668,3 +1645,24 @@ class BrainStructureManager:
             self.sqlController.update_session(annotation_session.id, update_dict=update_dict)
 
 
+    def create_average_foundation_brain(self):
+        brains = ['MD585', 'MD589', 'MD594']
+        volumes = []
+        for brain in brains:
+            brain_path = os.path.join(
+                self.registration_data, brain, f"{brain}_10.0x10.0x10.0um_sagittal.tif"
+            )
+            if not os.path.exists(brain_path):
+                print(f"{brain_path} does not exist")
+                sys.exit()
+
+            volumes.append(brain_path)
+
+        fiducials = [
+            [(10,20,30),(40,50,60),(20,35,45)],  # for mouse1
+            [(11,21,30),(39,49,61),(19,36,46)],  # for mouse2
+            [(10,19,31),(41,52,59),(20,37,44)],  # for mouse3
+        ]
+
+        avg_img = average_volumes_with_fiducials(volumes, fiducials, transform_type="rigid")
+        sitk.WriteImage(avg_img, "average_volume.nii.gz")
