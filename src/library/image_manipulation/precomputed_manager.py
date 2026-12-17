@@ -208,6 +208,7 @@ class NgPrecomputedMaker:
                 )
                 tq.insert(tasks)
                 tq.execute()
+                print(f'\tCreated downsample at {outpath.rstrip('/')}/{cv.key}')
 
                 # Preserve previously written mips' sharding configs and snapshot the newly created mip
                 with open(info_path, "r") as f:
