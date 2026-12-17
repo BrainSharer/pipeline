@@ -3,9 +3,10 @@ import math
 import os
 from pathlib import Path
 import sys
-from typing import List, Tuple
+import numpy as np
 from PIL import Image
 from dask.graph_manipulation import chunks
+import tifffile
 Image.MAX_IMAGE_PIXELS = None
 
 PIPELINE_ROOT = Path("./src").absolute()
@@ -20,7 +21,7 @@ def print_pyramid(factors, resolutions, chunks):
         is_iso = NgPrecomputedMaker.is_isomorphic(resolution=s)
         print(f"{i:<10} {str(r):<30} {str(s):<30} {str(c):<30} {str(is_iso):<30}")
 
-############################3
+############################
 
 
 def _clean_num(val: float) -> int | float:
@@ -172,18 +173,26 @@ if __name__ == "__main__":
         exit(1)
 
     test_image_path = os.path.join(image_path, files[0])
-    with Image.open(test_image_path) as test_image:
-        nx, ny = test_image.size          #
+    test_image = tifffile.imread(test_image_path)
+    ny,nx = test_image.shape
     z_dim = len(files)
     if z_dim < 5:
         z_dim = 450
+    dtype_name = np.dtype(test_image.dtype).name
+
+    if dtype_name == "uint8":
+        dtype_bytes = 1
+    elif dtype_name == "uint16":
+        dtype_bytes = 2
+    else:
+        raise ValueError(f"Unsupported dtype: {dtype_name}")
     del test_image  # Free memory
     volume_size_xyz = (nx,ny,z_dim)
 
     resolutions, factors, chunks = calculate_mip_specs(
       res_um=resolution,
       volume_size=volume_size_xyz,
-      dtype_bytes=2,
+      dtype_bytes=dtype_bytes,
   )
 
     for mip, (res, chk) in enumerate(zip(resolutions, chunks)):
@@ -203,12 +212,13 @@ if __name__ == "__main__":
     resolutions, factors, chunks = calculate_mip_specs(
         res_um=resolution,
         volume_size=volume_size_xyz,
-        dtype_bytes=2,
+        dtype_bytes=dtype_bytes,
     )
 
     print(f'{resolutions=}')
     print(f'{factors=}')
     print(f'{chunks=}')
+    print(f'{dtype_bytes=}')
     
 
     for mip, (res, chk) in enumerate(zip(resolutions, chunks)):
@@ -219,7 +229,8 @@ if __name__ == "__main__":
 
     print('\n##################### Using compute mipmaps ###############################\n')
     volume_size_xyz = (nx, ny, z_dim)
-    resolutions, scales, chunks = NgPrecomputedMaker.compute_mipmaps(resolution, volume_size_xyz )
+
+    resolutions, scales, chunks = NgPrecomputedMaker.compute_mipmaps(resolution, volume_size_xyz, dtype_bytes=dtype_bytes )
     print_pyramid(resolutions, scales, chunks)
 
 
