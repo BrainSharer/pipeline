@@ -180,18 +180,19 @@ class NgPrecomputedMaker:
             tq.insert(task)
             tq.execute()
             print(f'Created transfer task with chunks={chunks[0]} to layer {outpath} sharded={self.shard}')
-            print('\tFinished transfer task\n')
+            print('\tFinished transfer task\n')        
         ################################
         # Snapshot Mip 0's sharding metadata so single-mip downsample calls cannot alter its shard_bits
         if self.shard:
             local_out = outpath.replace("file://", "")
             info_path = os.path.join(local_out, "info")
+            if not os.path.exists(info_path):
+                print(f'Missing info file: {info_path}')
+                print(f'Cannot proceed. Try deleting {self.output} ')
+                print(f'Neuroglancer data creation task did not finish properly.')
+                exit(0)
             with open(info_path, "r") as f:
-                saved_sharding = {
-                    i: scale["sharding"]
-                    for i, scale in enumerate(json.load(f).get("scales", []))
-                    if "sharding" in scale
-                }
+                saved_sharding = {i: scale["sharding"] for i, scale in enumerate(json.load(f).get("scales", [])) if "sharding" in scale}
 
             for mip, factor in enumerate(factors):
                 target_chunk = chunks[mip + 1]
@@ -224,25 +225,19 @@ class NgPrecomputedMaker:
             # No sharding, create a zillion gz files instead
             for mip in range(0, mips):
                 factor_mip = factors[mip]
-                resolution_mip = resolutions[mip]
                 chunk_mip = chunks[mip]
-                mip_path = os.path.join(self.output, f"{resolution_mip[0]}_{resolution_mip[1]}_{resolution_mip[2]}")
-                if os.path.exists(mip_path):
-                    print(f'Output path {mip_path} already exists. Skipping downsample task.')
-                    continue
                 try:
                     cv = CloudVolume(outpath, mip=mip)
                 except Exception as e:
                     print(f"Error creating CloudVolume for mip {mip}: {e}")
                     continue
-                task = tc.create_downsampling_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, compress=True, factor=factor_mip, chunk_size=chunk_size)
+                task = tc.create_downsampling_tasks(cv.layer_cloudpath, mip=mip, num_mips=1, compress=True, factor=factor_mip, chunk_size=chunk_mip)
 
                 tq.insert(task)            
                 tq.execute()
-                print(f'Created downsample task at mip={mip} factor={factor_mip} with chunks={chunk_mip} resolution = {resolution_mip} sharded={self.shard}')
-                print(f'\tOutput: {mip_path}')
+                print(f'Created downsample task at mip={mip} factor={factor_mip} with chunks={chunk_mip} sharded={self.shard}')
 
-        print(f"\nComplete! pyramid built through Mip {mips} at {outpath}")
+        print(f"\nComplete! pyramid built through {mips} mips at {outpath}")
 
 
     @staticmethod
