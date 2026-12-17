@@ -2,7 +2,9 @@
 Creates a 3D Mesh
 """
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import multiprocessing as mp
+import glob
 import json
 import os
 import sys
@@ -20,10 +22,11 @@ from timeit import default_timer as timer
 import dask.array as da
 from dask import delayed
 from dask.diagnostics import ProgressBar
-import tifffile as tiff
+import tifffile
 from skimage.morphology import remove_small_objects
 from scipy.ndimage import distance_transform_edt
 import zarr
+import re
 
 
 
@@ -41,6 +44,10 @@ from library.image_manipulation.filelocation_manager import FileLocationManager
 from library.image_manipulation.neuroglancer_manager import NumpyToNeuroglancer, MESHDTYPE
 from library.utilities.utilities_process import get_cpus
 from pipeline.scripts.mesh_utilities import label_vessels_zarr
+_SLAB_XYZ = None
+_Z0 = 0
+_Z1 = 0
+_SEG_OUTPATH = ""        
 
 
 def get_group_boundaries(n):
@@ -73,7 +80,7 @@ class MeshPipeline():
         xy *=  self.scale
         z *= self.scale
         self.scales = (int(xy), int(xy), int(z))
-        self.chunk = 128
+        self.chunk = 64
         self.volume_size = 0
         self.encoding = 'compressed_segmentation' #'compressed_segmentation' or 'raw'
         if self.encoding == 'compressed_segmentation':
@@ -274,6 +281,9 @@ class MeshPipeline():
             chunk_size=labels.chunksize,  # rechunk of image X,Y,Z in voxels
             volume_size=[labels.shape[0], labels.shape[1], labels.shape[2]],  # z,x,y
         )
+
+
+        
         vol = CloudVolume(self.mesh_input_dir, info=info, compress=True, progress=False)
         vol.commit_info()
         with ProgressBar():
@@ -841,6 +851,137 @@ class MeshPipeline():
         self.process_mesh()
         print('Finished running all')
 
+    def mesher(self):
+        """test all in one function"""
+        tq = LocalTaskQueue(parallel=self.cpus)
+        image_path = os.path.join(self.fileLocationManager.neuroglancer_data, 'C1')
+        mesh_path = os.path.join(self.fileLocationManager.neuroglancer_data, 'mesh')
+        os.makedirs(mesh_path, exist_ok=True)
+        num_lod = 2
+
+        ##### begin insert
+        # 1. Open the existing sharded image volume at Mip 1 (2000_2000_2000)
+        src_cloudpath = f'file://{image_path}'
+
+        src_vol = CloudVolume(src_cloudpath, mip=self.mip, parallel=False, progress=False)
+        vol_size = [int(d) for d in src_vol.volume_size]
+        res_nm = [int(r) for r in src_vol.resolution]
+
+        print(f"Source Mip {self.mip} ({src_vol.key}): size={vol_size}, res={res_nm}"
+            f" nm, dtype={src_vol.dtype}")
+
+        # 2. Initialize the new segmentation volume at data/mesh (as Mip 0 of data/mesh)
+        info = CloudVolume.create_new_info(
+            num_channels=1,
+            layer_type="segmentation",
+            data_type="uint32",
+            encoding="compressed_segmentation",
+            resolution=res_nm,
+            voxel_offset=[0, 0, 0],
+            chunk_size=(64,64,64),
+            volume_size=vol_size,
+        )
+        dst_seg_path = f'file://{mesh_path}'
+        dst_vol = CloudVolume(dst_seg_path, info=info, parallel=False, progress=False)
+        dst_vol.commit_info()
+
+        # 3. Copy & binarize in chunk-aligned 3D blocks (512x512x512 = 128 MiB per block)
+        bx, by, bz = (512,512,512)
+        blocks = [
+            (
+                x0,
+                min(x0 + bx, vol_size[0]),
+                y0,
+                min(y0 + by, vol_size[1]),
+                z0,
+                min(z0 + bz, vol_size[2]),
+            )
+            for z0 in range(0, vol_size[2], bz)
+            for y0 in range(0, vol_size[1], by)
+            for x0 in range(0, vol_size[0], bx)
+        ]
+
+        print(f"Converting {len(blocks)} 3D blocks into segmentation volume...")
+        threshold = 0
+        for x0, x1, y0, y1, z0, z1 in tqdm(blocks, desc="Blocks", unit="blk"):
+            # Read from sharded image volume -> shape (X, Y, Z, 1)
+            data = src_vol[x0:x1, y0:y1, z0:z1]
+
+            # Skip completely empty background blocks to save disk space and time
+            if not np.any(data > threshold):
+                continue
+
+            # Convert foreground (> threshold) to segment ID 1 (uint8)
+            seg_block = (data[..., 0] > threshold).astype(np.uint32)
+            dst_vol[x0:x1, y0:y1, z0:z1] = seg_block
+
+        ##### end insert
+        #self.ng.init_precomputed(mesh_path, self.volume_size, encoding=self.encoding)
+
+        #mesh_data_path = os.path.join(mesh_path, self.mesh_path)
+        #os.makedirs(mesh_data_path, exist_ok=True)
+        mesh_tasks = tc.create_meshing_tasks(
+            dst_seg_path,
+            mip=0,
+            shape=(256, 256, 256),
+            simplification=True,
+            max_simplification_error=40,
+            sharded=True,
+            fill_missing=True
+        )
+        tq.insert(mesh_tasks)
+        tq.execute()
+        ############### begin mesh insert
+        print('Creating meshing manifest tasks')
+        #tasks = tc.create_mesh_manifest_tasks(mesh_path, mesh_dir=self.mesh_path) # The second phase of creating mesh
+        tasks = tc.create_mesh_manifest_tasks(dst_seg_path) # The second phase of creating mesh
+        tq.insert(tasks)
+        tq.execute()
+
+
+        #update mesh info
+        #cv.info['mesh'] = self.mesh_path
+        #cv.commit_info()
+
+        segment_properties_path = os.path.join(dst_seg_path.replace('file://', ''), 'names')
+        
+        ids = [1]
+        ids = [int(i) for i in ids if i > 0]
+
+        segment_properties = {str(id): str(id) for id in ids}
+
+        os.makedirs(segment_properties_path, exist_ok=True)
+        info = {
+            "@type": "neuroglancer_segment_properties",
+            "inline": {
+                "ids": [str(number) for number, _ in segment_properties.items()],
+                "properties": [{
+                    "id": "label",
+                    "type": "label",
+                    "values": [str(label) for _, label in segment_properties.items()]
+                }]
+            }
+        }
+        with open(os.path.join(segment_properties_path, 'info'), 'w') as file:
+            json.dump(info, file, indent=2)
+        print(f'Wrote segment properties to {segment_properties_path}')
+
+        ################# end mesh insert
+        # 6. Merge Fragments into Neuroglancer Sharded Multi-Resolution Mesh
+        print(f"Merging mesh fragments into sharded multi-res mesh (nlod={num_lod})...")
+        merge_tasks = tc.create_sharded_multires_mesh_tasks(
+            dst_seg_path,
+            num_lod=num_lod,
+        )
+        tq.insert(merge_tasks)
+        tq.execute()
+
+        print(f"3D segmentation mesh complete at: {self.layer_path}")
+
+
+
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Work on Animal')
     parser.add_argument('--animal', help='Enter the animal', required=True)
@@ -882,6 +1023,7 @@ if __name__ == '__main__':
         "status": pipeline.check_status,
         "all": pipeline.run_all,
         "vessels": pipeline.process_vessels,
+        "mesher": pipeline.mesher
     }
 
     if task in function_mapping:
