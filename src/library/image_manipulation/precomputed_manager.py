@@ -142,7 +142,15 @@ class NgPrecomputedMaker:
         """This function creates all the downsamples of the precomputed neuroglancer data"""
 
         image_manager = ImageManager(self.input)
-        factors, resolutions, chunks  = self.compute_mipmaps(self.get_scales(), image_manager.volume_size)
+        dtype_name = np.dtype(image_manager.dtype).name
+
+        if dtype_name == "uint8":
+            dtype_bytes = 1
+        elif dtype_name == "uint16":
+            dtype_bytes = 2
+        else:
+            dtype_bytes = 2
+        factors, resolutions, chunks  = self.compute_mipmaps(self.get_scales(), image_manager.volume_size, dtype_bytes=dtype_bytes)
         base_resolution = resolutions[0]
         print(f'len factors={len(factors)} len resolutions={len(resolutions)} len chunks={len(chunks)}')
         mips = len(factors)  # number of downsampled levels to create (excluding the original)
@@ -154,6 +162,7 @@ class NgPrecomputedMaker:
         np.set_printoptions(legacy="1.25")
         print(f'Resolution: {self.get_scales()}')
         print(f'Number of channels {image_manager.num_channels}')
+        print(f'Number of bytes used {dtype_bytes}')
         print(f"{'Mip':<10} {'Factor':<30} {'Resolution (µm)':<30} {'Chunk':<30} {'Is ISO':<30}")
         print("-" * 120)
         for i, (r, s, c) in enumerate(zip(factors, resolutions, chunks)):
