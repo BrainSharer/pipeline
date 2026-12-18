@@ -863,7 +863,7 @@ class MeshPipeline():
         # 1. Open the existing sharded image volume at Mip 1 (2000_2000_2000)
         src_cloudpath = f'file://{image_path}'
 
-        src_vol = CloudVolume(src_cloudpath, mip=self.mip, parallel=False, progress=False)
+        src_vol = CloudVolume(src_cloudpath, mip=self.mip)
         vol_size = [int(d) for d in src_vol.volume_size]
         res_nm = [int(r) for r in src_vol.resolution]
 
@@ -882,7 +882,7 @@ class MeshPipeline():
             volume_size=vol_size,
         )
         dst_seg_path = f'file://{mesh_path}'
-        dst_vol = CloudVolume(dst_seg_path, info=info, parallel=False, progress=False)
+        dst_vol = CloudVolume(dst_seg_path, info=info)
         dst_vol.commit_info()
 
         # 3. Copy & binarize in chunk-aligned 3D blocks (512x512x512 = 128 MiB per block)
@@ -918,30 +918,31 @@ class MeshPipeline():
         ##### end insert
         #self.ng.init_precomputed(mesh_path, self.volume_size, encoding=self.encoding)
 
-        #mesh_data_path = os.path.join(mesh_path, self.mesh_path)
-        #os.makedirs(mesh_data_path, exist_ok=True)
+
         mesh_tasks = tc.create_meshing_tasks(
             dst_seg_path,
             mip=0,
             shape=(256, 256, 256),
             simplification=True,
             max_simplification_error=40,
-            sharded=True,
+            sharded=False,
+            compress=True,
+            progress=True,
             fill_missing=True
         )
         tq.insert(mesh_tasks)
         tq.execute()
         ############### begin mesh insert
         print('Creating meshing manifest tasks')
-        #tasks = tc.create_mesh_manifest_tasks(mesh_path, mesh_dir=self.mesh_path) # The second phase of creating mesh
         tasks = tc.create_mesh_manifest_tasks(dst_seg_path) # The second phase of creating mesh
         tq.insert(tasks)
         tq.execute()
 
-
         #update mesh info
-        #cv.info['mesh'] = self.mesh_path
-        #cv.commit_info()
+        #cloud_volume = CloudVolume(dst_seg_path, self.mip)
+        #cloud_volume.info['mesh'] = self.mesh_path
+        #cloud_volume.commit_info()
+
 
         segment_properties_path = os.path.join(dst_seg_path.replace('file://', ''), 'names')
         
@@ -969,14 +970,12 @@ class MeshPipeline():
         ################# end mesh insert
         # 6. Merge Fragments into Neuroglancer Sharded Multi-Resolution Mesh
         print(f"Merging mesh fragments into sharded multi-res mesh (nlod={num_lod})...")
-        merge_tasks = tc.create_sharded_multires_mesh_tasks(
-            dst_seg_path,
-            num_lod=num_lod,
-        )
-        tq.insert(merge_tasks)
+        #merge_tasks = tc.create_sharded_multires_mesh_tasks(dst_seg_path, num_lod=num_lod,)
+        tasks = tc.create_unsharded_multires_mesh_tasks(dst_seg_path, num_lod=num_lod)
+        tq.insert(tasks)
         tq.execute()
 
-        print(f"3D segmentation mesh complete at: {self.layer_path}")
+        print(f"3D segmentation mesh complete at: {dst_seg_path}")
 
 
 
