@@ -966,7 +966,7 @@ class MeshPipeline():
         with open(os.path.join(segment_properties_path, 'info'), 'w') as file:
             json.dump(info, file, indent=2)
         print(f'Wrote segment properties to {segment_properties_path}')
-
+        return
         ################# end mesh insert
         # 6. Merge Fragments into Neuroglancer Sharded Multi-Resolution Mesh
         print(f"Merging mesh fragments into sharded multi-res mesh (nlod={num_lod})...")
