@@ -924,7 +924,7 @@ class MeshPipeline():
             mip=0,
             shape=(256, 256, 256),
             simplification=True,
-            max_simplification_error=40,
+            max_simplification_error=2000,
             sharded=False,
             compress=True,
             progress=True,
