@@ -921,7 +921,7 @@ class MeshPipeline():
             simplification=True,
             max_simplification_error=3200,
             dust_threshold=1000,
-            sharded=True,
+            sharded=False,
             fill_missing=True
         )
         tq.insert(mesh_tasks)
