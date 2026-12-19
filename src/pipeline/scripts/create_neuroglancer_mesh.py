@@ -2,9 +2,7 @@
 Creates a 3D Mesh
 """
 import argparse
-from concurrent.futures import ProcessPoolExecutor, as_completed
-import multiprocessing as mp
-import glob
+from concurrent.futures import ProcessPoolExecutor
 import json
 import os
 import sys
@@ -22,11 +20,9 @@ from timeit import default_timer as timer
 import dask.array as da
 from dask import delayed
 from dask.diagnostics import ProgressBar
-import tifffile
 from skimage.morphology import remove_small_objects
 from scipy.ndimage import distance_transform_edt
 import zarr
-import re
 
 
 
@@ -857,7 +853,7 @@ class MeshPipeline():
         image_path = os.path.join(self.fileLocationManager.neuroglancer_data, 'C1')
         mesh_path = os.path.join(self.fileLocationManager.neuroglancer_data, 'mesh')
         os.makedirs(mesh_path, exist_ok=True)
-        num_lod = 2
+        num_lod = 3
 
         ##### begin insert
         # 1. Open the existing sharded image volume at Mip 1 (2000_2000_2000)
@@ -867,9 +863,8 @@ class MeshPipeline():
         vol_size = [int(d) for d in src_vol.volume_size]
         res_nm = [int(r) for r in src_vol.resolution]
 
-        print(f"Source Mip {self.mip} ({src_vol.key}): size={vol_size}, res={res_nm}"
+        print(f"Source Mip {self.mip} key=({src_vol.key}): size={vol_size}, res={res_nm}"
             f" nm, dtype={src_vol.dtype}")
-
         # 2. Initialize the new segmentation volume at data/mesh (as Mip 0 of data/mesh)
         info = CloudVolume.create_new_info(
             num_channels=1,
@@ -922,21 +917,28 @@ class MeshPipeline():
         mesh_tasks = tc.create_meshing_tasks(
             dst_seg_path,
             mip=0,
-            shape=(256, 256, 256),
+            shape=(512, 512, 512),
             simplification=True,
-            max_simplification_error=2000,
-            sharded=False,
-            compress=True,
-            progress=True,
+            max_simplification_error=3200,
+            dust_threshold=1000,
+            sharded=True,
             fill_missing=True
         )
         tq.insert(mesh_tasks)
         tq.execute()
+
+        #print(f"Merging mesh fragments into sharded multi-res mesh (nlod={num_lod})...")
+        #merge_tasks = tc.create_sharded_multires_mesh_tasks(dst_seg_path, num_lod=num_lod,)
+        #tq.insert(merge_tasks)
+        #tq.execute()
+        #return
         ############### begin mesh insert
         print('Creating meshing manifest tasks')
         tasks = tc.create_mesh_manifest_tasks(dst_seg_path) # The second phase of creating mesh
         tq.insert(tasks)
         tq.execute()
+
+
 
         #update mesh info
         #cloud_volume = CloudVolume(dst_seg_path, self.mip)
@@ -969,11 +971,6 @@ class MeshPipeline():
         return
         ################# end mesh insert
         # 6. Merge Fragments into Neuroglancer Sharded Multi-Resolution Mesh
-        print(f"Merging mesh fragments into sharded multi-res mesh (nlod={num_lod})...")
-        #merge_tasks = tc.create_sharded_multires_mesh_tasks(dst_seg_path, num_lod=num_lod,)
-        tasks = tc.create_unsharded_multires_mesh_tasks(dst_seg_path, num_lod=num_lod)
-        tq.insert(tasks)
-        tq.execute()
 
         print(f"3D segmentation mesh complete at: {dst_seg_path}")
 

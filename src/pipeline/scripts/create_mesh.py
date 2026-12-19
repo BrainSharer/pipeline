@@ -15,39 +15,11 @@ from taskqueue.taskqueue import LocalTaskQueue
 # CONFIG
 ############################################
 
-TIFF_DIR = "/net/birdstore/Active_Atlas_Data/data_root/pipeline_data/X/preps/C1/downsampled_10"
-OUT_VOL = "file:///net/birdstore/Active_Atlas_Data/data_root/pipeline_data/X/www/neuroglancer_data/C1"
-
-if os.path.exists(OUT_VOL.replace("file://", "")):
-    print(f"Removing and creating output directory: {OUT_VOL}")
-    shutil.rmtree(OUT_VOL.replace("file://", ""))
-os.makedirs(OUT_VOL.replace("file://", ""))
-
-um2nanom = 1000.0
-VOXEL_SIZE = (int(10 * um2nanom), int(10 * um2nanom), int(10 * um2nanom))  # in nanometers
-CHUNK_SIZE = (64, 64, 64)
-DOWNSAMPLE_LEVELS = 3
-
-############################################
-# LOAD TIFF STACK (LAZY)
-############################################
-print("Creating output at ", OUT_VOL)
-
-############################################
-# CREATE CLOUDVOLUME
-############################################
-
-
-# -----------------------------
-# USER CONFIG
-# -----------------------------
-NUM_MIPS = 5               # resolution pyramid depth
-SEG_DTYPE = np.uint32
 
 # -----------------------------
 # CREATE NEUROGLANCER VOLUME
 # -----------------------------
-def create_volume():
+def create_volume(volume_size, layer_path):
 
     info = CloudVolume.create_new_info(
         num_channels=1,
@@ -57,9 +29,9 @@ def create_volume():
         resolution=VOXEL_SIZE,  # Size of X,Y,Z pixels in nanometers,
         voxel_offset = [0,0,0],  # values X,Y,Z values in voxels
         chunk_size = CHUNK_SIZE,  # rechunk of image X,Y,Z in voxels
-        volume_size = [1037,789,1332],  # X,Y,Z size in voxels
+        volume_size = volume_size,  # X,Y,Z size in voxels
     )
-    vol = CloudVolume(OUT_VOL, info=info, compress=False, progress=True)
+    vol = CloudVolume(layer_path, info=info, compress=False, progress=True)
     vol.commit_info()
     return vol
 
@@ -89,8 +61,8 @@ def create_volume():
 # -----------------------------
 # STREAM TIFF STACK INTO VOLUME
 # -----------------------------
-def ingest_tiffs(vol):
-    files = sorted(glob.glob(os.path.join(TIFF_DIR, "*.tif")))
+def ingest_tiffs(vol, tiff_path, seg_dtype, chunk_size):
+    files = sorted(glob.glob(os.path.join(tiff_path, "*.tif")))
     assert len(files) == vol.info['scales'][0]['size'][2], "Number of TIFF files does not match volume Z size"
 
     z = 0
@@ -114,13 +86,10 @@ def ingest_tiffs(vol):
 # -----------------------------
 # DOWNSAMPLE SEGMENTATION PYRAMID
 # -----------------------------
-def build_mips():
+def build_mips(layer_path):
     tq = LocalTaskQueue(parallel=8)
 
-    tasks = tc.create_downsampling_tasks(
-        layer_path=OUT_VOL,
-        num_mips=NUM_MIPS
-    )
+    tasks = tc.create_downsampling_tasks(layer_path=layer_path, num_mips=1)
 
     tq.insert(tasks)
     tq.execute()
@@ -129,27 +98,32 @@ def build_mips():
 # -----------------------------
 # BUILD MULTI-RES MESH PYRAMID
 # -----------------------------
-def build_meshes():
+def build_meshes(layer_path):
     tq = LocalTaskQueue(parallel=8)
 
     tasks = tc.create_meshing_tasks(
-        layer_path=OUT_VOL,
+        layer_path=layer_path,
         mip=0,
-        max_simplification_error=40,  # microns, tune for vessels
-        mesh_dir="meshes"
+        shape=(256, 256, 256),
+        simplification=True,
+        max_simplification_error=2000,
+        sharded=False,
+        compress=True,
+        progress=True,
+        fill_missing=True
     )
     tq.insert(tasks)
     tq.execute()
 
-    tasks = tc.create_mesh_manifest_tasks(OUT_VOL, mesh_dir="meshes") # Second Pass
+    tasks = tc.create_mesh_manifest_tasks(layer_path) # Second Pass
     tq.insert(tasks)    
     tq.execute()
 
-    tasks = tc.create_unsharded_multires_mesh_tasks(OUT_VOL, num_lod=3, mesh_dir="meshes")
+    tasks = tc.create_unsharded_multires_mesh_tasks(layer_path, num_lod=2)
     tq.insert(tasks)    
     tq.execute()
 
-    cloud_volume = CloudVolume(OUT_VOL, 0)
+    cloud_volume = CloudVolume(layer_path, 0)
     cloud_volume.info['segment_properties'] = 'names'
     cloud_volume.commit_info()
     segment_properties = {str(id): str(id) for id in [0,1]}
@@ -172,6 +146,16 @@ def build_meshes():
         json.dump(info, file, indent=2)
 
 
+def get_volume_size(tiff_path):
+    tiff_files = sorted(os.listdir(tiff_path))
+    if not tiff_files:
+        raise FileNotFoundError(f"No TIFF files found in {tiff_path}")
+
+    first = tiff.imread(os.path.join(tiff_path, tiff_files[0]))
+    height, width = first.shape
+    num_slices = len(tiff_files)
+    volume_size_xyz = (width, height, num_slices)
+    return volume_size_xyz
 
 
 
@@ -179,9 +163,26 @@ def build_meshes():
 # MAIN
 # -----------------------------
 if __name__ == "__main__":
-    vol = create_volume()
-    ingest_tiffs(vol)
-    build_mips()
-    build_meshes()
+    TIFF_DIR = "/net/birdstore/Active_Atlas_Data/data_root/pipeline_data/X/preps/C1/downsampled_10"
+    cloud_path = "/net/birdstore/Active_Atlas_Data/data_root/pipeline_data/X/www/neuroglancer_data/mesh"
+
+    os.makedirs(cloud_path, exist_ok=True)
+
+
+    um2nanom = 1000.0
+    VOXEL_SIZE = (int(10 * um2nanom), int(10 * um2nanom), int(10 * um2nanom))  # in nanometers
+    CHUNK_SIZE = (64, 64, 64)
+    # -----------------------------
+    # USER CONFIG
+    # -----------------------------
+    NUM_MIPS = 5               # resolution pyramid depth
+    SEG_DTYPE = np.uint32
+    layer_path = f"file://{cloud_path}"
+
+    volume_size = get_volume_size(TIFF_DIR)
+    vol = create_volume(volume_size=volume_size, layer_path=layer_path)
+    ingest_tiffs(vol, TIFF_DIR, SEG_DTYPE, CHUNK_SIZE)
+    build_mips(layer_path=layer_path)
+    build_meshes(layer_path=layer_path)
 
     print("✔ Neuroglancer multi-resolution segmentation mesh complete")
